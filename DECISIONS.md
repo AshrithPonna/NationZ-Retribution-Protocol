@@ -12,6 +12,6 @@ With the three aforementioned ideas of **changed game logistics, applicable rule
 
 ## Projected Decomposition Log 
 `The entries below are representative and reflective of the predicted course of development for the project.`
-| first trial |
-| :-- | 
-| first | 
+| Step Iteration | | Implementation | | Oracle Methodology|
+| :-- | | :-- | | :-- |
+| #1 | |
