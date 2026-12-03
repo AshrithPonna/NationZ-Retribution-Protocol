@@ -10,3 +10,6 @@ _This documentation details the planning decomposition of the CS18000, Project 5
 
 With the three aforementioned ideas of **changed game logistics, applicable rule trials, and the investment of multiple steps towards the added feature** being applicable, by definition, the chosen twist is the right size for the project and its context. 
 
+## Projected Decomposition Log 
+`The entries below are representative and reflective of the predicted course of development for the project.`
+
