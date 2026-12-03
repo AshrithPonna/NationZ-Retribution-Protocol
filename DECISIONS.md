@@ -15,5 +15,12 @@ With the three aforementioned ideas of **changed game logistics, applicable rule
 | Step Iteration | Implementation | Oracle Methodology|
 | :-- | :-- | :-- |
 | #1 | Map Rendering | Eyes (viewing the window) |
-| #2 | Basic Player Controls | Trialing + Eyes (clicking inputs and viewing screen) | 
-| #3 | Creating Client Sprite (w/anims) | Eyes (viewing sprite and animations in window) | 
+| #2 | Basic Player Controls | Eyes/Run (clicking inputs and viewing screen) | 
+| #3 | Creating Client Sprite (w/anims) | Eyes/Run (viewing sprite and animations in window and via inputs) |
+| #4 | Creating Weapon Sprites (w/anims) | Eyes/Clicks (viewing sprites and animations in window and via inputs) 
+| #5 | Adding Weapon Chest Sprites (w/anims) | Eyes/Clicks (viewing sprites and animations in window and via inputs) 
+| #6 | Adding Wave System | Eyes/Time (more and more zombie hordes each wave; indicative of difficulty increases-viewed on window and during gameplay)
+| #7 | Adding Time System | Eyes/Time (visibility decreases in the night, which is when waves occur-viewed on window and during gameplay)
+| #8 | Adding Boundaries | Eyes/Inputs (collision prevention viewed on window and via client sprite movement)
+| #9 | Creating Enemy Sprites | Eyes/Inputs (viewing enemy sprites on screen and via attacks from them to client sprite)
+| #10 |
