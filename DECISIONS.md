@@ -14,4 +14,6 @@ With the three aforementioned ideas of **changed game logistics, applicable rule
 `The entries below are representative and reflective of the predicted course of development for the project.`
 | Step Iteration | Implementation | Oracle Methodology|
 | :-- | :-- | :-- |
-| #1 | ~ | ~ |
+| #1 | Map Rendering | Eyes (viewing the window) |
+| #2 | Basic Player Controls | Trialing + Eyes (clicking inputs and viewing screen) | 
+| #3 | Creating Client Sprite (w/anims) | Eyes (viewing sprite and animations in window) | 
