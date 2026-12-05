@@ -251,7 +251,7 @@ class KeyInput implements KeyListener {
 class Player {
 
     /** Tiles are 48x48 in the source sheets; we enlarge for visibility on the map. */
-    private static final double RENDER_SCALE = 3.0;
+    private static final double RENDER_SCALE = 5.25;
 
     /**
      * The legs sheet (scientist.png) is offset by one column relative to the top
