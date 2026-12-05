@@ -491,6 +491,14 @@ class Enemy {
     private float y;
     private float speed = 90f; // map pixels / second; zombies shamble
 
+    /**
+     * Centre-to-centre distance (in map pixels) at which a zombie stops chasing
+     * and swings. This is larger than the two sprites' combined half-widths, so
+     * the zombie stays just outside the player instead of walking into it and
+     * being hidden by the player's sprite.
+     */
+    private static final float ATTACK_RANGE = 200f;
+
     private State state = State.IDLE;
     private boolean facingLeft = false;
     private final int spriteDrawSize;
@@ -506,13 +514,13 @@ class Enemy {
 
         idleRight   = build(sheet, IDLE_FIRST, IDLE_LAST, false, 160, true);
         walkRight   = build(sheet, WALK_FIRST, WALK_LAST, false, 120, true);
-        attackRight = build(sheet, ATTACK_FIRST, ATTACK_LAST, false, 80, true);
+        attackRight = build(sheet, ATTACK_FIRST, ATTACK_LAST, false, 80, false);
         hitRight    = build(sheet, HIT_FIRST, HIT_LAST, false, 90, false);
         deathRight  = build(sheet, DEATH_FIRST, DEATH_LAST, false, 120, false);
 
         idleLeft   = build(sheet, IDLE_FIRST, IDLE_LAST, true, 160, true);
         walkLeft   = build(sheet, WALK_FIRST, WALK_LAST, true, 120, true);
-        attackLeft = build(sheet, ATTACK_FIRST, ATTACK_LAST, true, 80, true);
+        attackLeft = build(sheet, ATTACK_FIRST, ATTACK_LAST, true, 80, false);
         hitLeft    = build(sheet, HIT_FIRST, HIT_LAST, true, 90, false);
         deathLeft  = build(sheet, DEATH_FIRST, DEATH_LAST, true, 120, false);
     }
@@ -559,6 +567,16 @@ class Enemy {
             }
             return;
         }
+        if (state == State.ATTACK) {
+            Animation atk = facingLeft ? attackLeft : attackRight;
+            atk.update(deltaMillis);
+            // One-shot: return to idle once the swing finishes, so the zombie can
+            // re-approach and attack again.
+            if (atk.isFinished()) {
+                state = State.IDLE;
+            }
+            return;
+        }
 
         // Chase the player: steer by the delta, pick facing, then move toward it.
         float dx = 0f;
@@ -572,6 +590,18 @@ class Enemy {
 
         if (moving) {
             facingLeft = dx < 0f;
+
+            // Once we are within striking distance, stop walking in and swing
+            // instead. Keeping this gap means the zombie stays just outside the
+            // player rather than overlapping (and being hidden behind) its sprite.
+            if (dist <= ATTACK_RANGE) {
+                state = State.ATTACK;
+                Animation atk = facingLeft ? attackLeft : attackRight;
+                atk.reset();
+                atk.update(deltaMillis);
+                return;
+            }
+
             float dt = deltaMillis / 1000f;
             x += (dx / dist) * speed * dt;
             y += (dy / dist) * speed * dt;
@@ -587,6 +617,11 @@ class Enemy {
         Animation a = state == State.WALK ? (facingLeft ? walkLeft : walkRight)
                                           : (facingLeft ? idleLeft : idleRight);
         a.update(deltaMillis);
+    }
+
+    /** True while the zombie is mid-swing, so the renderer can draw it in front. */
+    public boolean isAttacking() {
+        return state == State.ATTACK;
     }
 
     /** Draws the zombie; same coordinate transform convention as Player.draw. */
@@ -789,11 +824,21 @@ class GamePanel extends JPanel implements Runnable {
         offsetY = (panelH - drawH) / 2;
 
         g2d.drawImage(mapImage, offsetX, offsetY, drawW, drawH, null);
-        if (enemy != null) {
+        // Normally the player is drawn last (in front). But while the zombie is
+        // attacking, draw it on top so its swing is fully visible instead of being
+        // hidden behind the player's sprite.
+        if (enemy != null && enemy.isAttacking()) {
+            if (player != null) {
+                player.draw(g2d, scale, offsetX, offsetY);
+            }
             enemy.draw(g2d, scale, offsetX, offsetY);
-        }
-        if (player != null) {
-            player.draw(g2d, scale, offsetX, offsetY);
+        } else {
+            if (enemy != null) {
+                enemy.draw(g2d, scale, offsetX, offsetY);
+            }
+            if (player != null) {
+                player.draw(g2d, scale, offsetX, offsetY);
+            }
         }
 
         if (showCoords) {
