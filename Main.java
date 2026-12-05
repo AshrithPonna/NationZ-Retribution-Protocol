@@ -493,11 +493,11 @@ class Enemy {
 
     /**
      * Centre-to-centre distance (in map pixels) at which a zombie stops chasing
-     * and swings. This is larger than the two sprites' combined half-widths, so
-     * the zombie stays just outside the player instead of walking into it and
-     * being hidden by the player's sprite.
+     * and swings. This sits just past the two sprites' combined half-widths
+     * (~176px) so the zombie stands right next to the player with only a minute
+     * visible gap, instead of walking fully into it.
      */
-    private static final float ATTACK_RANGE = 200f;
+    private static final float ATTACK_RANGE = 182f;
 
     private State state = State.IDLE;
     private boolean facingLeft = false;
