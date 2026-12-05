@@ -1,0 +1,504 @@
+import javax.imageio.ImageIO;
+import javax.swing.JFrame;
+import javax.swing.JPanel;
+import javax.swing.SwingUtilities;
+import javax.swing.WindowConstants;
+import java.awt.Dimension;
+import java.awt.Graphics;
+import java.awt.Graphics2D;
+import java.awt.RenderingHints;
+import java.awt.event.KeyEvent;
+import java.awt.event.KeyListener;
+import java.awt.event.MouseAdapter;
+import java.awt.event.MouseEvent;
+import java.awt.image.BufferedImage;
+import java.io.File;
+import java.io.IOException;
+import java.util.EnumMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * Application entry point. Opens a 2D game window showing the survivor
+ * safehouse map with a keyboard-controlled player you can move around with
+ * WASD / arrow keys.
+ *
+ * <p>Everything is in a single source file so the whole game can be launched
+ * with just: java Main.java
+ */
+public class Main {
+
+    public static final String MAP_DIR = "assets";
+    public static final String SPRITE_DIR = MAP_DIR + "/sprites";
+
+    public static void main(String[] args) {
+        SwingUtilities.invokeLater(Main::start);
+    }
+
+    private static void start() {
+        GamePanel panel = buildSafehousePanel();
+
+        JFrame frame = new JFrame("NationZ: Retribution Protocol - Safehouse");
+        frame.setDefaultCloseOperation(WindowConstants.EXIT_ON_CLOSE);
+        frame.add(panel);
+        frame.pack();
+        frame.setLocationRelativeTo(null);
+        frame.setVisible(true);
+
+        panel.requestFocusInWindow();
+        panel.startGame();
+    }
+
+    /**
+     * Wires up the map + a survivor player. The survivor is layered: legs/bottom
+     * (scientist.png) drawn underneath the upper body (scientist_top.png). Both
+     * are 48x48 tiles keyed by the same direction-row/frame-column grid, so the
+     * legs animate in lockstep with the top. walkFrames and idleColumn are easy
+     * to adjust if the animation looks off.
+     */
+    private static GamePanel buildSafehousePanel() {
+        SpriteSheet legs = SpriteSheet.load(SPRITE_DIR + "/scientist.png", 48, 48);
+        SpriteSheet top = SpriteSheet.load(SPRITE_DIR + "/scientist_top.png", 48, 48);
+        Player player = new Player(legs, top, 960, 760, 4, 0);
+        return new GamePanel(MAP_DIR + "/01_survivor_safehouse_furnished_2x.png", player);
+    }
+}
+
+/**
+ * Cardinal facing directions for a top-down sprite. Each direction maps to a
+ * row in the sprite sheet. If the orientation/animation of a given row looks
+ * wrong in-game, just change its row index here.
+ */
+enum Direction {
+    DOWN(0),
+    LEFT(1),
+    RIGHT(2),
+    UP(3);
+
+    /** Row index in the sprite sheet for this facing. */
+    public final int sheetRow;
+
+    Direction(int sheetRow) {
+        this.sheetRow = sheetRow;
+    }
+}
+
+/**
+ * Loads a sprite sheet and slices it into fixed-size tiles on a uniform grid.
+ */
+class SpriteSheet {
+
+    private final BufferedImage sheet;
+    private final int tileWidth;
+    private final int tileHeight;
+
+    public SpriteSheet(BufferedImage sheet, int tileWidth, int tileHeight) {
+        this.sheet = sheet;
+        this.tileWidth = tileWidth;
+        this.tileHeight = tileHeight;
+    }
+
+    public static SpriteSheet load(String path, int tileWidth, int tileHeight) {
+        try {
+            BufferedImage img = ImageIO.read(new File(path));
+            if (img == null) {
+                throw new IOException("Unreadable image: " + path);
+            }
+            return new SpriteSheet(img, tileWidth, tileHeight);
+        } catch (IOException e) {
+            throw new RuntimeException("Failed to load sprite sheet: " + path, e);
+        }
+    }
+
+    public int columns() {
+        return sheet.getWidth() / tileWidth;
+    }
+
+    public int rows() {
+        return sheet.getHeight() / tileHeight;
+    }
+
+    /**
+     * Extracts a single sprite tile at the given column/row, copied into an
+     * independent ARGB image so it can be cached safely.
+     */
+    public BufferedImage getCroppedSprite(int col, int row) {
+        int x = col * tileWidth;
+        int y = row * tileHeight;
+        BufferedImage tile = new BufferedImage(tileWidth, tileHeight, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = tile.createGraphics();
+        g.drawImage(sheet, 0, 0, tileWidth, tileHeight, x, y, x + tileWidth, y + tileHeight, null);
+        g.dispose();
+        return tile;
+    }
+}
+
+/**
+ * A simple looping frame sequence that advances based on accumulated time.
+ */
+class Animation {
+
+    private final BufferedImage[] frames;
+    private final int frameDurationMillis;
+
+    private int currentFrame;
+    private long elapsed;
+
+    public Animation(BufferedImage[] frames, int frameDurationMillis) {
+        if (frames == null || frames.length == 0) {
+            throw new IllegalArgumentException("Animation needs at least one frame");
+        }
+        this.frames = frames;
+        this.frameDurationMillis = frameDurationMillis;
+    }
+
+    public void update(long deltaMillis) {
+        if (frames.length <= 1) {
+            return;
+        }
+        elapsed += deltaMillis;
+        while (elapsed >= frameDurationMillis) {
+            elapsed -= frameDurationMillis;
+            currentFrame = (currentFrame + 1) % frames.length;
+        }
+    }
+
+    public void reset() {
+        currentFrame = 0;
+        elapsed = 0;
+    }
+
+    public BufferedImage currentFrame() {
+        return frames[currentFrame];
+    }
+
+    public int width() {
+        return frames[0].getWidth();
+    }
+
+    public int height() {
+        return frames[0].getHeight();
+    }
+}
+
+/**
+ * Tracks currently-held keys for smooth 8-directional movement. Supports both
+ * WASD and the arrow keys.
+ */
+class KeyInput implements KeyListener {
+
+    private final Set<Integer> pressed = new HashSet<>();
+
+    @Override
+    public void keyPressed(KeyEvent e) {
+        pressed.add(e.getKeyCode());
+    }
+
+    @Override
+    public void keyReleased(KeyEvent e) {
+        pressed.remove(e.getKeyCode());
+    }
+
+    @Override
+    public void keyTyped(KeyEvent e) {
+        // not used
+    }
+
+    public boolean isDown(int keyCode) {
+        return pressed.contains(keyCode);
+    }
+
+    /** Unit-ish movement vector from held keys: x = right+, y = down+. */
+    public float moveX() {
+        float dx = 0f;
+        if (isDown(KeyEvent.VK_D) || isDown(KeyEvent.VK_RIGHT)) dx += 1f;
+        if (isDown(KeyEvent.VK_A) || isDown(KeyEvent.VK_LEFT)) dx -= 1f;
+        return dx;
+    }
+
+    public float moveY() {
+        float dy = 0f;
+        if (isDown(KeyEvent.VK_S) || isDown(KeyEvent.VK_DOWN)) dy += 1f;
+        if (isDown(KeyEvent.VK_W) || isDown(KeyEvent.VK_UP)) dy -= 1f;
+        return dy;
+    }
+
+    public boolean isMoving() {
+        return moveX() != 0f || moveY() != 0f;
+    }
+
+    public void clear() {
+        pressed.clear();
+    }
+}
+
+/**
+ * A top-down player character driven by keyboard input. The player's position
+ * lives in map-image pixel space (independent of how the map is scaled onto the
+ * panel), so it stays aligned with the map at any window size.
+ *
+ * The sprite sheets are read as: row = facing direction, columns = animation
+ * frames. The survivor is a layered sprite pack: a legs/bottom sheet (e.g.
+ * scientist.png) composited underneath an upper-body sheet (e.g.
+ * scientist_top.png). Both layers share the same direction-row and
+ * frame-column grid, so frame N of the legs lines up with frame N of the top.
+ * If the art looks wrong (e.g. walking animates a weapon swing), tweak
+ * walkFrames, the Direction row indices, or the idle column.
+ */
+class Player {
+
+    /** Tiles are 48x48 in the source sheets; we enlarge for visibility on the map. */
+    private static final double RENDER_SCALE = 2.5;
+
+    private final Map<Direction, Animation> walkAnimations = new EnumMap<>(Direction.class);
+    private final Map<Direction, Animation> idleAnimations = new EnumMap<>(Direction.class);
+
+    private float x;
+    private float y;
+
+    /** Movement speed in map-image pixels per second. */
+    private float speed = 320f;
+
+    private Direction facing = Direction.DOWN;
+    private boolean moving = false;
+
+    private final int spriteDrawSize;
+
+    /**
+     * Builds the player from two aligned layered sheets: the legs/bottom drawn
+     * underneath and the upper-body top drawn over it. Pass the same sheet twice
+     * for a single-layer sprite.
+     */
+    public Player(SpriteSheet legsSheet, SpriteSheet topSheet, int worldX, int worldY,
+                  int walkFrames, int idleColumn) {
+        this.x = worldX;
+        this.y = worldY;
+        this.spriteDrawSize = (int) Math.round(topSheet.getCroppedSprite(0, 0).getWidth() * RENDER_SCALE);
+
+        int frames = Math.min(walkFrames, legsSheet.columns());
+        frames = Math.min(frames, topSheet.columns());
+        int idleCol = Math.min(idleColumn, Math.min(legsSheet.columns(), topSheet.columns()) - 1);
+
+        for (Direction dir : Direction.values()) {
+            BufferedImage[] walk = new BufferedImage[frames];
+            for (int c = 0; c < frames; c++) {
+                walk[c] = composite(legsSheet.getCroppedSprite(c, dir.sheetRow),
+                        topSheet.getCroppedSprite(c, dir.sheetRow));
+            }
+            walkAnimations.put(dir, new Animation(walk, 120));
+
+            BufferedImage idleFrame = composite(
+                    legsSheet.getCroppedSprite(idleCol, dir.sheetRow),
+                    topSheet.getCroppedSprite(idleCol, dir.sheetRow));
+            idleAnimations.put(dir, new Animation(new BufferedImage[] { idleFrame }, 120));
+        }
+    }
+
+    /** Draws the top layer over the bottom layer onto a fresh tile. */
+    private static BufferedImage composite(BufferedImage bottom, BufferedImage top) {
+        int w = Math.max(bottom.getWidth(), top.getWidth());
+        int h = Math.max(bottom.getHeight(), top.getHeight());
+        BufferedImage out = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = out.createGraphics();
+        g.drawImage(bottom, 0, 0, null);
+        g.drawImage(top, 0, 0, null);
+        g.dispose();
+        return out;
+    }
+
+    public void update(long deltaMillis, KeyInput input, int worldWidth, int worldHeight) {
+        float mx = input.moveX();
+        float my = input.moveY();
+        moving = (mx != 0f || my != 0f);
+
+        if (moving) {
+            // Normalise the diagonal so it is not faster than straight movement.
+            float len = (float) Math.sqrt(mx * mx + my * my);
+            mx /= len;
+            my /= len;
+
+            facing = pickFacing(mx, my);
+
+            float dt = deltaMillis / 1000f;
+            x += mx * speed * dt;
+            y += my * speed * dt;
+
+            // Keep the sprite centre inside the map bounds.
+            int half = spriteDrawSize / 2;
+            x = Math.max(half, Math.min(worldWidth - half, x));
+            y = Math.max(half, Math.min(worldHeight - half, y));
+        }
+
+        Animation anim = moving ? walkAnimations.get(facing) : idleAnimations.get(facing);
+        anim.update(deltaMillis);
+    }
+
+    /** Chooses the dominant facing from the movement vector (8-dir input -> 4-dir art). */
+    private static Direction pickFacing(float mx, float my) {
+        if (Math.abs(mx) >= Math.abs(my)) {
+            return mx > 0 ? Direction.RIGHT : Direction.LEFT;
+        }
+        return my > 0 ? Direction.DOWN : Direction.UP;
+    }
+
+    /**
+     * Draws the player. The caller transforms panel coordinates to map-image
+     * coordinates via scale/offsetX/offsetY; the player's (x, y) is its centre in
+     * map-image space.
+     */
+    public void draw(Graphics2D g, double scale, int offsetX, int offsetY) {
+        BufferedImage frame = (moving ? walkAnimations.get(facing) : idleAnimations.get(facing)).currentFrame();
+        int drawSize = (int) Math.round(spriteDrawSize * scale);
+        int half = drawSize / 2;
+        int sx = offsetX + (int) Math.round(x * scale) - half;
+        int sy = offsetY + (int) Math.round(y * scale) - half;
+        g.drawImage(frame, sx, sy, drawSize, drawSize, null);
+    }
+
+    public Direction getFacing() {
+        return facing;
+    }
+
+    public boolean isMoving() {
+        return moving;
+    }
+}
+
+/**
+ * 2D game panel that renders a top-down map (e.g. the survivor safehouse) and a
+ * keyboard-driven player over it for NationZ: Retribution Protocol.
+ *
+ * <p>The map is scaled to fit the panel and centered. The player lives in map-image
+ * pixel coordinates and is drawn through the same transform, so it stays glued to the
+ * map regardless of window size. A fixed-timestep-ish loop drives updates and repaints.
+ */
+class GamePanel extends JPanel implements Runnable {
+
+    private static final int TARGET_FPS = 60;
+
+    private final BufferedImage mapImage;
+    private final Player player;
+    private final KeyInput input = new KeyInput();
+
+    private volatile boolean running = false;
+    private Thread gameThread;
+
+    // Map-to-panel transform, recomputed each paint and reused for the player.
+    private double scale = 1.0;
+    private int offsetX = 0;
+    private int offsetY = 0;
+
+    public GamePanel(String mapPath, Player player) {
+        this(mapPath, new Dimension(1100, 850), player);
+    }
+
+    public GamePanel(String mapPath, Dimension displaySize, Player player) {
+        this.mapImage = loadMap(mapPath);
+        this.player = player;
+        setPreferredSize(displaySize);
+        setBackground(java.awt.Color.BLACK);
+
+        // Input: the panel must be focusable, and arrow keys must not be swallowed
+        // by Swing's focus-traversal.
+        setFocusable(true);
+        addKeyListener(input);
+        setFocusTraversalKeysEnabled(false);
+        addMouseListener(new MouseAdapter() {
+            @Override
+            public void mousePressed(MouseEvent e) {
+                requestFocusInWindow();
+            }
+        });
+    }
+
+    private BufferedImage loadMap(String path) {
+        try {
+            File file = new File(path);
+            if (!file.exists()) {
+                System.err.println("Map file not found: " + file.getAbsolutePath());
+                return null;
+            }
+            return ImageIO.read(file);
+        } catch (IOException e) {
+            System.err.println("Failed to load map: " + path + " (" + e.getMessage() + ")");
+            return null;
+        }
+    }
+
+    public void startGame() {
+        if (running) {
+            return;
+        }
+        running = true;
+        gameThread = new Thread(this, "GameLoop");
+        gameThread.start();
+    }
+
+    public void stopGame() {
+        running = false;
+    }
+
+    @Override
+    public void run() {
+        final long framePeriod = 1_000_000_000L / TARGET_FPS;
+        long lastTime = System.nanoTime();
+        while (running) {
+            long now = System.nanoTime();
+            long deltaNanos = now - lastTime;
+            lastTime = now;
+            long deltaMillis = deltaNanos / 1_000_000L;
+
+            if (mapImage != null && player != null) {
+                player.update(deltaMillis, input, mapImage.getWidth(), mapImage.getHeight());
+            }
+            repaint();
+
+            // Simple frame pacing.
+            long sleep = framePeriod - (System.nanoTime() - now);
+            if (sleep > 0) {
+                try {
+                    Thread.sleep(sleep / 1_000_000L, (int) (sleep % 1_000_000L));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    running = false;
+                }
+            }
+        }
+    }
+
+    @Override
+    protected void paintComponent(Graphics g) {
+        super.paintComponent(g);
+        if (mapImage == null) {
+            return;
+        }
+        Graphics2D g2d = (Graphics2D) g.create();
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        g2d.setRenderingHint(RenderingHints.KEY_RENDERING,
+                RenderingHints.VALUE_RENDER_QUALITY);
+
+        int panelW = getWidth();
+        int panelH = getHeight();
+        int imgW = mapImage.getWidth();
+        int imgH = mapImage.getHeight();
+
+        // Scale to fit while preserving aspect ratio, then center.
+        scale = Math.min((double) panelW / imgW, (double) panelH / imgH);
+        int drawW = (int) Math.round(imgW * scale);
+        int drawH = (int) Math.round(imgH * scale);
+        offsetX = (panelW - drawW) / 2;
+        offsetY = (panelH - drawH) / 2;
+
+        g2d.drawImage(mapImage, offsetX, offsetY, drawW, drawH, null);
+        if (player != null) {
+            player.draw(g2d, scale, offsetX, offsetY);
+        }
+        g2d.dispose();
+    }
+
+    public BufferedImage getMapImage() {
+        return mapImage;
+    }
+}
