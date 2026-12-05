@@ -35,4 +35,6 @@ With the three aforementioned ideas of **changed game logistics, applicable rule
 | #18 | Adding Time Constraint (to power-ups) | Eyes/Time/Experience (power-up effects are viewed on screen and when they are removed by visual indicators; after a certain amount of time, the effect experience, and during the experience, this is seen.
 ## Tour Logo TODO
 
+## Asset Credits TODO
+
 
