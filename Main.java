@@ -249,10 +249,15 @@ class KeyInput implements KeyListener {
 class Player {
 
     /** Tiles are 48x48 in the source sheets; we enlarge for visibility on the map. */
-    private static final double RENDER_SCALE = 4.0;
+    private static final double RENDER_SCALE = 3.0;
 
-    private final Map<Direction, Animation> walkAnimations = new EnumMap<>(Direction.class);
-    private final Map<Direction, Animation> idleAnimations = new EnumMap<>(Direction.class);
+    // Decoupled layers: each facing resolves to ONE composited pose built from
+    // the legs sheet's own idle column and the top sheet's own idle column, so
+    // the two layers no longer have to share a frame grid (the legs sheet has 6
+    // columns while the top has 15; sampling both by the same wide index was
+    // reading the legs' death/out-of-range frames). Direction rows are still
+    // shared for now and can be refined per-layer later.
+    private final Map<Direction, BufferedImage> poses = new EnumMap<>(Direction.class);
 
     private float x;
     private float y;
@@ -276,23 +281,23 @@ class Player {
         this.y = worldY;
         this.spriteDrawSize = (int) Math.round(topSheet.getCroppedSprite(0, 0).getWidth() * RENDER_SCALE);
 
-        int frames = Math.min(walkFrames, legsSheet.columns());
-        frames = Math.min(frames, topSheet.columns());
-        int idleCol = Math.min(idleColumn, Math.min(legsSheet.columns(), topSheet.columns()) - 1);
+        // Each layer has its own grid, so clamp the idle column independently.
+        // Column 0 of every row is the standing/idle pose, which is the only one
+        // guaranteed to be present and never a death frame on either sheet.
+        int legsIdleCol = clamp(idleColumn, legsSheet.columns());
+        int topIdleCol = clamp(idleColumn, topSheet.columns());
 
         for (Direction dir : Direction.values()) {
-            BufferedImage[] walk = new BufferedImage[frames];
-            for (int c = 0; c < frames; c++) {
-                walk[c] = composite(legsSheet.getCroppedSprite(c, dir.sheetRow),
-                        topSheet.getCroppedSprite(c, dir.sheetRow));
-            }
-            walkAnimations.put(dir, new Animation(walk, 120));
-
-            BufferedImage idleFrame = composite(
-                    legsSheet.getCroppedSprite(idleCol, dir.sheetRow),
-                    topSheet.getCroppedSprite(idleCol, dir.sheetRow));
-            idleAnimations.put(dir, new Animation(new BufferedImage[] { idleFrame }, 120));
+            int row = dir.sheetRow;
+            BufferedImage pose = composite(
+                    legsSheet.getCroppedSprite(legsIdleCol, row),
+                    topSheet.getCroppedSprite(topIdleCol, row));
+            poses.put(dir, pose);
         }
+    }
+
+    private static int clamp(int col, int columns) {
+        return Math.max(0, Math.min(col, columns - 1));
     }
 
     /** Draws the top layer over the bottom layer onto a fresh tile. */
@@ -329,9 +334,6 @@ class Player {
             x = Math.max(half, Math.min(worldWidth - half, x));
             y = Math.max(half, Math.min(worldHeight - half, y));
         }
-
-        Animation anim = moving ? walkAnimations.get(facing) : idleAnimations.get(facing);
-        anim.update(deltaMillis);
     }
 
     /** Chooses the dominant facing from the movement vector (8-dir input -> 4-dir art). */
@@ -348,7 +350,7 @@ class Player {
      * map-image space.
      */
     public void draw(Graphics2D g, double scale, int offsetX, int offsetY) {
-        BufferedImage frame = (moving ? walkAnimations.get(facing) : idleAnimations.get(facing)).currentFrame();
+        BufferedImage frame = poses.get(facing);
         int drawSize = (int) Math.round(spriteDrawSize * scale);
         int half = drawSize / 2;
         int sx = offsetX + (int) Math.round(x * scale) - half;
