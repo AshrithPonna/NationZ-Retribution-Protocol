@@ -62,7 +62,9 @@ public class Main {
         SpriteSheet legs = SpriteSheet.load(SPRITE_DIR + "/scientist.png", 48, 48);
         SpriteSheet top = SpriteSheet.load(SPRITE_DIR + "/scientist_top.png", 48, 48);
         Player player = new Player(legs, top, 960, 760, 5, 1);
-        return new GamePanel(MAP_DIR + "/01_survivor_safehouse_furnished_2x.png", player);
+        SpriteSheet zombie = SpriteSheet.load(SPRITE_DIR + "/zombie.png", 32, 32);
+        Enemy enemy = new Enemy(zombie, 500, 500);
+        return new GamePanel(MAP_DIR + "/01_survivor_safehouse_furnished_2x.png", player, enemy);
     }
 }
 
@@ -135,6 +137,20 @@ class SpriteSheet {
         g.dispose();
         return tile;
     }
+
+    /** Returns a horizontally mirrored copy of the tile at the given column (row 0). */
+    public BufferedImage getCroppedSpriteMirrored(int col, int row) {
+        return mirror(getCroppedSprite(col, row));
+    }
+
+    /** Produces a left/right flipped copy of an image (used for single-facing art). */
+    public static BufferedImage mirror(BufferedImage src) {
+        BufferedImage out = new BufferedImage(src.getWidth(), src.getHeight(), BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = out.createGraphics();
+        g.drawImage(src, src.getWidth(), 0, -src.getWidth(), src.getHeight(), null);
+        g.dispose();
+        return out;
+    }
 }
 
 /**
@@ -144,32 +160,59 @@ class Animation {
 
     private final BufferedImage[] frames;
     private final int frameDurationMillis;
+    private final boolean loop;
 
     private int currentFrame;
     private long elapsed;
+    private boolean finished;
 
     public Animation(BufferedImage[] frames, int frameDurationMillis) {
+        this(frames, frameDurationMillis, true);
+    }
+
+    /**
+     * @param loop when false the animation clamps on its last frame and reports
+     *             {@link #isFinished()} (used for one-shot actions like hit/death).
+     */
+    public Animation(BufferedImage[] frames, int frameDurationMillis, boolean loop) {
         if (frames == null || frames.length == 0) {
             throw new IllegalArgumentException("Animation needs at least one frame");
         }
         this.frames = frames;
         this.frameDurationMillis = frameDurationMillis;
+        this.loop = loop;
     }
 
     public void update(long deltaMillis) {
-        if (frames.length <= 1) {
+        if (finished || frames.length <= 1) {
             return;
         }
         elapsed += deltaMillis;
         while (elapsed >= frameDurationMillis) {
             elapsed -= frameDurationMillis;
-            currentFrame = (currentFrame + 1) % frames.length;
+            if (currentFrame + 1 >= frames.length) {
+                if (loop) {
+                    currentFrame = 0;
+                } else {
+                    currentFrame = frames.length - 1;
+                    finished = true;
+                    break;
+                }
+            } else {
+                currentFrame++;
+            }
         }
     }
 
     public void reset() {
         currentFrame = 0;
         elapsed = 0;
+        finished = false;
+    }
+
+    /** True once a non-looping animation has played through its last frame. */
+    public boolean isFinished() {
+        return finished;
     }
 
     public BufferedImage currentFrame() {
@@ -394,6 +437,179 @@ class Player {
     public boolean isMoving() {
         return moving;
     }
+
+    /** Centre position in map-image pixel space. */
+    public float getX() {
+        return x;
+    }
+
+    public float getY() {
+        return y;
+    }
+}
+
+/**
+ * A top-down zombie enemy driven by the single-row action sheet zombie.png.
+ *
+ * <p>The sheet is laid out as one row of 32x32 tiles grouped by action (1-based
+ * per the artist): 1-5 death, 6-11 hit, 12-16 idle, 17-30 attack, 31-40 walk.
+ * In 0-based column terms that is:
+ *   DEATH [0..4]  HIT [5..10]  IDLE [11..15]  ATTACK [16..29]  WALK [30..39]
+ * The art faces a single direction (toward the viewer / down), so horizontal
+ * movement mirrors the frames to face left or right.
+ *
+ * <p>Behaviour is intentionally simple for this step: the zombie walks toward the
+ * player and plays its walk cycle while moving, or its idle cycle when stopped.
+ * The hit/attack/death states are wired up so they can be triggered later (e.g.
+ * from combat), but nothing invokes them yet.
+ */
+class Enemy {
+
+    private static final double RENDER_SCALE = 4.41;
+
+    /** 0-based inclusive column ranges of each action on zombie.png. */
+    private static final int DEATH_FIRST = 0,  DEATH_LAST = 4;
+    private static final int HIT_FIRST = 5,    HIT_LAST = 10;
+    private static final int IDLE_FIRST = 11,  IDLE_LAST = 15;
+    private static final int ATTACK_FIRST = 16, ATTACK_LAST = 29;
+    private static final int WALK_FIRST = 30,  WALK_LAST = 39;
+
+    private enum State { IDLE, WALK, ATTACK, HIT, DEATH }
+
+    private final Animation idleRight;
+    private final Animation walkRight;
+    private final Animation attackRight;
+    private final Animation hitRight;
+    private final Animation deathRight;
+    private final Animation idleLeft;
+    private final Animation walkLeft;
+    private final Animation attackLeft;
+    private final Animation hitLeft;
+    private final Animation deathLeft;
+
+    private float x;
+    private float y;
+    private float speed = 90f; // map pixels / second; zombies shamble
+
+    private State state = State.IDLE;
+    private boolean facingLeft = false;
+    private final int spriteDrawSize;
+
+    /**
+     * The player centre this zombie chases, and the world bounds. Passed in via
+     * update() each frame so the enemy can steer and clamp itself.
+     */
+    public Enemy(SpriteSheet sheet, int worldX, int worldY) {
+        this.x = worldX;
+        this.y = worldY;
+        this.spriteDrawSize = (int) Math.round(sheet.getCroppedSprite(0, 0).getWidth() * RENDER_SCALE);
+
+        idleRight   = build(sheet, IDLE_FIRST, IDLE_LAST, false, 160, true);
+        walkRight   = build(sheet, WALK_FIRST, WALK_LAST, false, 120, true);
+        attackRight = build(sheet, ATTACK_FIRST, ATTACK_LAST, false, 80, true);
+        hitRight    = build(sheet, HIT_FIRST, HIT_LAST, false, 90, false);
+        deathRight  = build(sheet, DEATH_FIRST, DEATH_LAST, false, 120, false);
+
+        idleLeft   = build(sheet, IDLE_FIRST, IDLE_LAST, true, 160, true);
+        walkLeft   = build(sheet, WALK_FIRST, WALK_LAST, true, 120, true);
+        attackLeft = build(sheet, ATTACK_FIRST, ATTACK_LAST, true, 80, true);
+        hitLeft    = build(sheet, HIT_FIRST, HIT_LAST, true, 90, false);
+        deathLeft  = build(sheet, DEATH_FIRST, DEATH_LAST, true, 120, false);
+    }
+
+    private static Animation build(SpriteSheet sheet, int first, int last,
+                                   boolean mirror, int frameMillis, boolean loop) {
+        int count = last - first + 1;
+        BufferedImage[] frames = new BufferedImage[count];
+        for (int i = 0; i < count; i++) {
+            frames[i] = mirror ? sheet.getCroppedSpriteMirrored(first + i, 0)
+                               : sheet.getCroppedSprite(first + i, 0);
+        }
+        return new Animation(frames, frameMillis, loop);
+    }
+
+    public boolean isDead() {
+        return state == State.DEATH;
+    }
+
+    /** Begins the death animation; the zombie stops chasing once dead. */
+    public void kill() {
+        if (state == State.DEATH) {
+            return;
+        }
+        state = State.DEATH;
+        (facingLeft ? deathLeft : deathRight).reset();
+    }
+
+    /**
+     * Advances the zombie: steers toward the player, picks the matching animation,
+     * and plays it. When one-shot states (hit/death) finish, it returns to idle.
+     */
+    public void update(long deltaMillis, Player player, int worldWidth, int worldHeight) {
+        if (state == State.DEATH) {
+            Animation d = facingLeft ? deathLeft : deathRight;
+            d.update(deltaMillis);
+            return;
+        }
+        if (state == State.HIT) {
+            Animation h = facingLeft ? hitLeft : hitRight;
+            h.update(deltaMillis);
+            if (h.isFinished()) {
+                state = State.IDLE;
+            }
+            return;
+        }
+
+        // Chase the player: steer by the delta, pick facing, then move toward it.
+        float dx = 0f;
+        float dy = 0f;
+        if (player != null) {
+            dx = player.getX() - x;
+            dy = player.getY() - y;
+        }
+        float dist = (float) Math.sqrt(dx * dx + dy * dy);
+        boolean moving = dist > 1f;
+
+        if (moving) {
+            facingLeft = dx < 0f;
+            float dt = deltaMillis / 1000f;
+            x += (dx / dist) * speed * dt;
+            y += (dy / dist) * speed * dt;
+
+            int half = spriteDrawSize / 2;
+            x = Math.max(half, Math.min(worldWidth - half, x));
+            y = Math.max(half, Math.min(worldHeight - half, y));
+            state = State.WALK;
+        } else {
+            state = State.IDLE;
+        }
+
+        Animation a = state == State.WALK ? (facingLeft ? walkLeft : walkRight)
+                                          : (facingLeft ? idleLeft : idleRight);
+        a.update(deltaMillis);
+    }
+
+    /** Draws the zombie; same coordinate transform convention as Player.draw. */
+    public void draw(Graphics2D g, double scale, int offsetX, int offsetY) {
+        Animation a = currentAnimation();
+        BufferedImage frame = a.currentFrame();
+        int drawSize = (int) Math.round(spriteDrawSize * scale);
+        int half = drawSize / 2;
+        int sx = offsetX + (int) Math.round(x * scale) - half;
+        int sy = offsetY + (int) Math.round(y * scale) - half;
+        g.drawImage(frame, sx, sy, drawSize, drawSize, null);
+    }
+
+    private Animation currentAnimation() {
+        switch (state) {
+            case DEATH:  return facingLeft ? deathLeft : deathRight;
+            case HIT:    return facingLeft ? hitLeft : hitRight;
+            case ATTACK: return facingLeft ? attackLeft : attackRight;
+            case WALK:   return facingLeft ? walkLeft : walkRight;
+            case IDLE:
+            default:     return facingLeft ? idleLeft : idleRight;
+        }
+    }
 }
 
 /**
@@ -410,6 +626,7 @@ class GamePanel extends JPanel implements Runnable {
 
     private final BufferedImage mapImage;
     private final Player player;
+    private final Enemy enemy;
     private final KeyInput input = new KeyInput();
 
     private volatile boolean running = false;
@@ -427,12 +644,21 @@ class GamePanel extends JPanel implements Runnable {
     private volatile int mousePanelY = -1;
 
     public GamePanel(String mapPath, Player player) {
-        this(mapPath, new Dimension(1100, 850), player);
+        this(mapPath, new Dimension(1100, 850), player, null);
+    }
+
+    public GamePanel(String mapPath, Player player, Enemy enemy) {
+        this(mapPath, new Dimension(1100, 850), player, enemy);
     }
 
     public GamePanel(String mapPath, Dimension displaySize, Player player) {
+        this(mapPath, displaySize, player, null);
+    }
+
+    public GamePanel(String mapPath, Dimension displaySize, Player player, Enemy enemy) {
         this.mapImage = loadMap(mapPath);
         this.player = player;
+        this.enemy = enemy;
         setPreferredSize(displaySize);
         setBackground(java.awt.Color.BLACK);
 
@@ -519,6 +745,9 @@ class GamePanel extends JPanel implements Runnable {
 
             if (mapImage != null && player != null) {
                 player.update(deltaMillis, input, mapImage.getWidth(), mapImage.getHeight());
+                if (enemy != null) {
+                    enemy.update(deltaMillis, player, mapImage.getWidth(), mapImage.getHeight());
+                }
             }
             repaint();
 
@@ -560,6 +789,9 @@ class GamePanel extends JPanel implements Runnable {
         offsetY = (panelH - drawH) / 2;
 
         g2d.drawImage(mapImage, offsetX, offsetY, drawW, drawH, null);
+        if (enemy != null) {
+            enemy.draw(g2d, scale, offsetX, offsetY);
+        }
         if (player != null) {
             player.draw(g2d, scale, offsetX, offsetY);
         }
