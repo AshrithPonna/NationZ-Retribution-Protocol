@@ -249,7 +249,7 @@ class KeyInput implements KeyListener {
 class Player {
 
     /** Tiles are 48x48 in the source sheets; we enlarge for visibility on the map. */
-    private static final double RENDER_SCALE = 2.5;
+    private static final double RENDER_SCALE = 4.0;
 
     private final Map<Direction, Animation> walkAnimations = new EnumMap<>(Direction.class);
     private final Map<Direction, Animation> idleAnimations = new EnumMap<>(Direction.class);
@@ -389,6 +389,12 @@ class GamePanel extends JPanel implements Runnable {
     private int offsetX = 0;
     private int offsetY = 0;
 
+    // TEMP: hover coordinate readout (in map-image pixel space, the same units
+    // the Player(worldX, worldY, ...) constructor uses). Toggle with the H key.
+    private volatile boolean showCoords = true;
+    private volatile int mousePanelX = -1;
+    private volatile int mousePanelY = -1;
+
     public GamePanel(String mapPath, Player player) {
         this(mapPath, new Dimension(1100, 850), player);
     }
@@ -408,6 +414,37 @@ class GamePanel extends JPanel implements Runnable {
             @Override
             public void mousePressed(MouseEvent e) {
                 requestFocusInWindow();
+            }
+        });
+
+        // TEMP: track the mouse so we can show exact map-image coordinates on hover.
+        addMouseMotionListener(new MouseAdapter() {
+            @Override
+            public void mouseMoved(MouseEvent e) {
+                mousePanelX = e.getX();
+                mousePanelY = e.getY();
+            }
+
+            @Override
+            public void mouseDragged(MouseEvent e) {
+                mousePanelX = e.getX();
+                mousePanelY = e.getY();
+            }
+
+            @Override
+            public void mouseExited(MouseEvent e) {
+                mousePanelX = -1;
+                mousePanelY = -1;
+            }
+        });
+
+        // TEMP: toggle the coordinate readout with the H key.
+        addKeyListener(new java.awt.event.KeyAdapter() {
+            @Override
+            public void keyPressed(KeyEvent e) {
+                if (e.getKeyCode() == KeyEvent.VK_H) {
+                    showCoords = !showCoords;
+                }
             }
         });
     }
@@ -495,7 +532,60 @@ class GamePanel extends JPanel implements Runnable {
         if (player != null) {
             player.draw(g2d, scale, offsetX, offsetY);
         }
+
+        if (showCoords) {
+            paintCoordOverlay(g2d, panelW, panelH);
+        }
         g2d.dispose();
+    }
+
+    /**
+     * TEMP debug helper: draws a crosshair at the mouse and labels it with the
+     * corresponding map-image pixel coordinates (the units used by the Player
+     * constructor) plus the raw panel coordinates.
+     */
+    private void paintCoordOverlay(Graphics2D g2d, int panelW, int panelH) {
+        // Always-present legend in the top-left telling the user what they see.
+        g2d.setFont(getFont().deriveFont(12f));
+        String legend = "Hover = map coords | H toggles";
+        java.awt.FontMetrics fm = g2d.getFontMetrics();
+        g2d.setColor(new java.awt.Color(0, 0, 0, 160));
+        g2d.fillRoundRect(6, 6, fm.stringWidth(legend) + 12, fm.getHeight() + 6, 8, 8);
+        g2d.setColor(java.awt.Color.WHITE);
+        g2d.drawString(legend, 12, 6 + fm.getAscent() + 3);
+
+        int mx = mousePanelX;
+        int my = mousePanelY;
+        if (mx < 0 || my < 0) {
+            return;
+        }
+
+        // Convert panel -> map-image pixel space.
+        int mapX = (int) Math.round((mx - offsetX) / scale);
+        int mapY = (int) Math.round((my - offsetY) / scale);
+
+        g2d.setColor(new java.awt.Color(255, 64, 64, 200));
+        // Crosshair spanning the panel.
+        g2d.drawLine(mx, 0, mx, panelH);
+        g2d.drawLine(0, my, panelW, my);
+        // Small ring at the cursor.
+        g2d.drawOval(mx - 4, my - 4, 8, 8);
+
+        String label = "map (" + mapX + ", " + mapY + ")  panel (" + mx + ", " + my + ")";
+        java.awt.FontMetrics lfm = g2d.getFontMetrics();
+        int pad = 6;
+        int boxW = lfm.stringWidth(label) + pad * 2;
+        int boxH = lfm.getHeight() + pad;
+        // Position the box near the cursor, flipping to stay on-screen.
+        int bx = mx + 12;
+        int by = my + 12;
+        if (bx + boxW > panelW) bx = mx - 12 - boxW;
+        if (by + boxH > panelH) by = my - 12 - boxH;
+
+        g2d.setColor(new java.awt.Color(0, 0, 0, 200));
+        g2d.fillRoundRect(bx, by, boxW, boxH, 8, 8);
+        g2d.setColor(java.awt.Color.YELLOW);
+        g2d.drawString(label, bx + pad, by + lfm.getAscent() + pad / 2);
     }
 
     public BufferedImage getMapImage() {
