@@ -255,15 +255,6 @@ class Player {
     /** Tiles are 48x48 in the source sheets; we enlarge for visibility on the map. */
     private static final double RENDER_SCALE = 4.41;
 
-    /**
-     * Animation columns are shared (same row, same column) between the legs sheet
-     * (scientist.png) and the top sheet (scientist_top.png). Column 0 is the death
-     * frame on the legs and is never used. Columns {@value #FIRST_COL}..{@value
-     * #LAST_COL} are the movement frames; the first of those doubles as idle.
-     */
-    private static final int FIRST_COL = 1;
-    private static final int LAST_COL = 5;
-
     private final Map<Direction, Animation> walkAnimations = new EnumMap<>(Direction.class);
     private final Map<Direction, Animation> idleAnimations = new EnumMap<>(Direction.class);
 
@@ -279,11 +270,19 @@ class Player {
     private final int spriteDrawSize;
 
     /**
-     * Builds the player from two layered sheets: legs/bottom drawn underneath and
-     * the upper-body top drawn over it. Rows are facing directions (on rows 0,2,4,6,
-     * clockwise from down); both layers share the same row index and the same
-     * column index for a given frame, sampling columns {@value #FIRST_COL}..{@value
-     * #LAST_COL} (column 0 is the unused death frame).
+     * Builds the player from two layered sheets whose grids are NOT the same:
+     * the legs/bottom (scientist.png) is composited underneath and the upper-body
+     * top (scientist_top.png) over it. Each facing has its OWN explicit tile lists,
+     * given as {row, col}, for each layer. The bottom drives the frame count; the
+     * top is cycled independently (wraps around when it has fewer frames than the
+     * bottom). The first frame of a facing is also used as its idle pose.
+     *
+     * On the bottom sheet, column 0 is the unused death frame, so the bottom lists
+     * only reference columns 1..5. Current mapping (bottom | top):
+     *   DOWN  -> 0,1..0,5  |  0,0 0,1
+     *   UP    -> 5,1..5,5  |  5,0 5,1
+     *   LEFT  -> 2,1..2,5  |  2,0 2,1
+     *   RIGHT -> 6,1..6,5  |  6,0 6,1
      */
     public Player(SpriteSheet legsSheet, SpriteSheet topSheet, int worldX, int worldY,
                   int walkFrames, int idleColumn) {
@@ -291,33 +290,40 @@ class Player {
         this.y = worldY;
         this.spriteDrawSize = (int) Math.round(topSheet.getCroppedSprite(0, 0).getWidth() * RENDER_SCALE);
 
-        // How many walk frames are available, bounded by both sheets' widths and
-        // the FIRST_COL..LAST_COL range (never column 0).
-        int available = LAST_COL - FIRST_COL + 1;
-        available = Math.min(available, legsSheet.columns() - FIRST_COL);
-        available = Math.min(available, topSheet.columns() - FIRST_COL);
-        int frames = Math.max(1, Math.min(walkFrames, available));
+        // Bottom (legs) tiles per facing: strictly columns 1..5, never column 0.
+        Map<Direction, int[][]> bottomTiles = new EnumMap<>(Direction.class);
+        bottomTiles.put(Direction.DOWN, range(0));
+        bottomTiles.put(Direction.UP, range(5));
+        bottomTiles.put(Direction.LEFT, range(2));
+        bottomTiles.put(Direction.RIGHT, range(6));
+
+        // Top tiles per facing: their own explicit lists (unchanged for up/left/right).
+        Map<Direction, int[][]> topTiles = new EnumMap<>(Direction.class);
+        topTiles.put(Direction.DOWN, new int[][] { { 0, 0 }, { 0, 1 } });
+        topTiles.put(Direction.UP, new int[][] { { 5, 0 }, { 5, 1 } });
+        topTiles.put(Direction.LEFT, new int[][] { { 2, 0 }, { 2, 1 } });
+        topTiles.put(Direction.RIGHT, new int[][] { { 6, 0 }, { 6, 1 } });
 
         for (Direction dir : Direction.values()) {
-            int row = dir.sheetRow;
+            int[][] bottom = bottomTiles.get(dir);
+            int[][] top = topTiles.get(dir);
 
-            // Idle is the first movement frame, composited from both layers.
-            BufferedImage idleFrame = composite(
-                    legsSheet.getCroppedSprite(FIRST_COL, row),
-                    topSheet.getCroppedSprite(FIRST_COL, row));
-            idleAnimations.put(dir, new Animation(new BufferedImage[] { idleFrame }, 120));
-
-            // Walk cycles through FIRST_COL..(FIRST_COL + frames - 1), same column
-            // for both the legs and the top so the layers stay aligned.
-            BufferedImage[] walk = new BufferedImage[frames];
-            for (int i = 0; i < frames; i++) {
-                int col = FIRST_COL + i;
+            BufferedImage[] walk = new BufferedImage[bottom.length];
+            for (int i = 0; i < bottom.length; i++) {
+                // Top cycles independently and wraps when it is shorter than bottom.
+                int[] t = top[i % top.length];
                 walk[i] = composite(
-                        legsSheet.getCroppedSprite(col, row),
-                        topSheet.getCroppedSprite(col, row));
+                        legsSheet.getCroppedSprite(bottom[i][1], bottom[i][0]),
+                        topSheet.getCroppedSprite(t[1], t[0]));
             }
             walkAnimations.put(dir, new Animation(walk, 120));
+            idleAnimations.put(dir, new Animation(new BufferedImage[] { walk[0] }, 120));
         }
+    }
+
+    /** Builds {row, col} tiles for columns 1..5 (column 0 is the unused death frame). */
+    private static int[][] range(int row) {
+        return new int[][] { { row, 1 }, { row, 2 }, { row, 3 }, { row, 4 }, { row, 5 } };
     }
 
     /** Draws the top layer over the bottom layer onto a fresh tile. */
