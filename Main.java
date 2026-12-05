@@ -52,15 +52,16 @@ public class Main {
 
     /**
      * Wires up the map + a survivor player. The survivor is layered: legs/bottom
-     * (scientist.png) drawn underneath the upper body (scientist_top.png). Both
-     * are 48x48 tiles keyed by the same direction-row/frame-column grid, so the
-     * legs animate in lockstep with the top. walkFrames and idleColumn are easy
-     * to adjust if the animation looks off.
+     * (scientist.png) drawn underneath the upper body (scientist_top.png). Both are
+     * 48x48 tiles sharing the same direction-row/frame-column grid, so frame N of
+     * the legs lines up with frame N of the top. Directions are on rows 0,2,4,6
+     * (clockwise from down) and movement uses columns 1..5; column 0 is an unused
+     * death frame.
      */
     private static GamePanel buildSafehousePanel() {
         SpriteSheet legs = SpriteSheet.load(SPRITE_DIR + "/scientist.png", 48, 48);
         SpriteSheet top = SpriteSheet.load(SPRITE_DIR + "/scientist_top.png", 48, 48);
-        Player player = new Player(legs, top, 960, 760, 4, 0);
+        Player player = new Player(legs, top, 960, 760, 5, 1);
         return new GamePanel(MAP_DIR + "/01_survivor_safehouse_furnished_2x.png", player);
     }
 }
@@ -71,11 +72,12 @@ public class Main {
  * wrong in-game, just change its row index here.
  */
 enum Direction {
-    // Rows go clockwise starting at down: down -> left -> up -> right.
+    // Directions sit on legs rows 0,2,4,6, going clockwise starting at down and
+    // turning to the right: down -> right -> up -> left.
     DOWN(0),
-    LEFT(1),
-    UP(2),
-    RIGHT(3);
+    RIGHT(2),
+    UP(4),
+    LEFT(6);
 
     /** Row index in the sprite sheet for this facing. */
     public final int sheetRow;
@@ -251,16 +253,16 @@ class KeyInput implements KeyListener {
 class Player {
 
     /** Tiles are 48x48 in the source sheets; we enlarge for visibility on the map. */
-    private static final double RENDER_SCALE = 5.25;
+    private static final double RENDER_SCALE = 4.41;
 
     /**
-     * The legs sheet (scientist.png) is offset by one column relative to the top
-     * sheet (scientist_top.png): the top's column 0 is the idle pose and columns
-     * 1.. are walk frames, while on the legs the idle pose lives in column 1 and
-     * columns 2.. are the matching walk frames. Column 0 of the legs is the death
-     * frame, which is why sampling both layers by the same column showed it.
+     * Animation columns are shared (same row, same column) between the legs sheet
+     * (scientist.png) and the top sheet (scientist_top.png). Column 0 is the death
+     * frame on the legs and is never used. Columns {@value #FIRST_COL}..{@value
+     * #LAST_COL} are the movement frames; the first of those doubles as idle.
      */
-    private static final int LEGS_COL_OFFSET = 1;
+    private static final int FIRST_COL = 1;
+    private static final int LAST_COL = 5;
 
     private final Map<Direction, Animation> walkAnimations = new EnumMap<>(Direction.class);
     private final Map<Direction, Animation> idleAnimations = new EnumMap<>(Direction.class);
@@ -278,9 +280,10 @@ class Player {
 
     /**
      * Builds the player from two layered sheets: legs/bottom drawn underneath and
-     * the upper-body top drawn over it. Rows are facing directions (clockwise from
-     * down); columns are animation frames, with the layers paired via
-     * {@link #LEGS_COL_OFFSET} so the legs never sample the death column.
+     * the upper-body top drawn over it. Rows are facing directions (on rows 0,2,4,6,
+     * clockwise from down); both layers share the same row index and the same
+     * column index for a given frame, sampling columns {@value #FIRST_COL}..{@value
+     * #LAST_COL} (column 0 is the unused death frame).
      */
     public Player(SpriteSheet legsSheet, SpriteSheet topSheet, int worldX, int worldY,
                   int walkFrames, int idleColumn) {
@@ -288,35 +291,33 @@ class Player {
         this.y = worldY;
         this.spriteDrawSize = (int) Math.round(topSheet.getCroppedSprite(0, 0).getWidth() * RENDER_SCALE);
 
-        // Idle uses top column 0 / legs column LEGS_COL_OFFSET for every facing.
-        // Walk uses top columns 1..N, legs columns (1+offset)..(N+offset). The
-        // frame count is capped by whichever sheet runs out of columns first.
-        int maxWalkByTop = topSheet.columns() - (LEGS_COL_OFFSET + 1);
-        int maxWalkByLegs = legsSheet.columns() - (2 * LEGS_COL_OFFSET);
-        int frames = Math.max(1, Math.min(walkFrames, Math.min(maxWalkByTop, maxWalkByLegs)));
+        // How many walk frames are available, bounded by both sheets' widths and
+        // the FIRST_COL..LAST_COL range (never column 0).
+        int available = LAST_COL - FIRST_COL + 1;
+        available = Math.min(available, legsSheet.columns() - FIRST_COL);
+        available = Math.min(available, topSheet.columns() - FIRST_COL);
+        int frames = Math.max(1, Math.min(walkFrames, available));
 
         for (Direction dir : Direction.values()) {
             int row = dir.sheetRow;
 
+            // Idle is the first movement frame, composited from both layers.
             BufferedImage idleFrame = composite(
-                    legsSheet.getCroppedSprite(clamp(LEGS_COL_OFFSET, legsSheet.columns()), row),
-                    topSheet.getCroppedSprite(0, row));
+                    legsSheet.getCroppedSprite(FIRST_COL, row),
+                    topSheet.getCroppedSprite(FIRST_COL, row));
             idleAnimations.put(dir, new Animation(new BufferedImage[] { idleFrame }, 120));
 
+            // Walk cycles through FIRST_COL..(FIRST_COL + frames - 1), same column
+            // for both the legs and the top so the layers stay aligned.
             BufferedImage[] walk = new BufferedImage[frames];
             for (int i = 0; i < frames; i++) {
-                int topCol = clamp(i + LEGS_COL_OFFSET, topSheet.columns());
-                int legsCol = clamp(i + 2 * LEGS_COL_OFFSET, legsSheet.columns());
+                int col = FIRST_COL + i;
                 walk[i] = composite(
-                        legsSheet.getCroppedSprite(legsCol, row),
-                        topSheet.getCroppedSprite(topCol, row));
+                        legsSheet.getCroppedSprite(col, row),
+                        topSheet.getCroppedSprite(col, row));
             }
             walkAnimations.put(dir, new Animation(walk, 120));
         }
-    }
-
-    private static int clamp(int col, int columns) {
-        return Math.max(0, Math.min(col, columns - 1));
     }
 
     /** Draws the top layer over the bottom layer onto a fresh tile. */
