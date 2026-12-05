@@ -71,10 +71,11 @@ public class Main {
  * wrong in-game, just change its row index here.
  */
 enum Direction {
+    // Rows go clockwise starting at down: down -> left -> up -> right.
     DOWN(0),
     LEFT(1),
-    RIGHT(2),
-    UP(3);
+    UP(2),
+    RIGHT(3);
 
     /** Row index in the sprite sheet for this facing. */
     public final int sheetRow;
@@ -238,26 +239,31 @@ class KeyInput implements KeyListener {
  * lives in map-image pixel space (independent of how the map is scaled onto the
  * panel), so it stays aligned with the map at any window size.
  *
- * The sprite sheets are read as: row = facing direction, columns = animation
- * frames. The survivor is a layered sprite pack: a legs/bottom sheet (e.g.
- * scientist.png) composited underneath an upper-body sheet (e.g.
- * scientist_top.png). Both layers share the same direction-row and
- * frame-column grid, so frame N of the legs lines up with frame N of the top.
- * If the art looks wrong (e.g. walking animates a weapon swing), tweak
- * walkFrames, the Direction row indices, or the idle column.
+ * The sprite sheets are read as: row = facing direction (clockwise from down),
+ * columns = animation frames. The survivor is a layered sprite pack: a legs/bottom
+ * sheet (scientist.png) composited underneath an upper-body sheet
+ * (scientist_top.png). The two layers do NOT share a column layout: on the top,
+ * column 0 is idle and columns 1.. are walk frames; on the legs the idle lives in
+ * column 1 and columns 2.. are the matching walk frames (column 0 is the death
+ * frame). See LEGS_COL_OFFSET. If the art still looks wrong, tweak walkFrames or
+ * the Direction row indices.
  */
 class Player {
 
     /** Tiles are 48x48 in the source sheets; we enlarge for visibility on the map. */
     private static final double RENDER_SCALE = 3.0;
 
-    // Decoupled layers: each facing resolves to ONE composited pose built from
-    // the legs sheet's own idle column and the top sheet's own idle column, so
-    // the two layers no longer have to share a frame grid (the legs sheet has 6
-    // columns while the top has 15; sampling both by the same wide index was
-    // reading the legs' death/out-of-range frames). Direction rows are still
-    // shared for now and can be refined per-layer later.
-    private final Map<Direction, BufferedImage> poses = new EnumMap<>(Direction.class);
+    /**
+     * The legs sheet (scientist.png) is offset by one column relative to the top
+     * sheet (scientist_top.png): the top's column 0 is the idle pose and columns
+     * 1.. are walk frames, while on the legs the idle pose lives in column 1 and
+     * columns 2.. are the matching walk frames. Column 0 of the legs is the death
+     * frame, which is why sampling both layers by the same column showed it.
+     */
+    private static final int LEGS_COL_OFFSET = 1;
+
+    private final Map<Direction, Animation> walkAnimations = new EnumMap<>(Direction.class);
+    private final Map<Direction, Animation> idleAnimations = new EnumMap<>(Direction.class);
 
     private float x;
     private float y;
@@ -271,9 +277,10 @@ class Player {
     private final int spriteDrawSize;
 
     /**
-     * Builds the player from two aligned layered sheets: the legs/bottom drawn
-     * underneath and the upper-body top drawn over it. Pass the same sheet twice
-     * for a single-layer sprite.
+     * Builds the player from two layered sheets: legs/bottom drawn underneath and
+     * the upper-body top drawn over it. Rows are facing directions (clockwise from
+     * down); columns are animation frames, with the layers paired via
+     * {@link #LEGS_COL_OFFSET} so the legs never sample the death column.
      */
     public Player(SpriteSheet legsSheet, SpriteSheet topSheet, int worldX, int worldY,
                   int walkFrames, int idleColumn) {
@@ -281,18 +288,30 @@ class Player {
         this.y = worldY;
         this.spriteDrawSize = (int) Math.round(topSheet.getCroppedSprite(0, 0).getWidth() * RENDER_SCALE);
 
-        // Each layer has its own grid, so clamp the idle column independently.
-        // Column 0 of every row is the standing/idle pose, which is the only one
-        // guaranteed to be present and never a death frame on either sheet.
-        int legsIdleCol = clamp(idleColumn, legsSheet.columns());
-        int topIdleCol = clamp(idleColumn, topSheet.columns());
+        // Idle uses top column 0 / legs column LEGS_COL_OFFSET for every facing.
+        // Walk uses top columns 1..N, legs columns (1+offset)..(N+offset). The
+        // frame count is capped by whichever sheet runs out of columns first.
+        int maxWalkByTop = topSheet.columns() - (LEGS_COL_OFFSET + 1);
+        int maxWalkByLegs = legsSheet.columns() - (2 * LEGS_COL_OFFSET);
+        int frames = Math.max(1, Math.min(walkFrames, Math.min(maxWalkByTop, maxWalkByLegs)));
 
         for (Direction dir : Direction.values()) {
             int row = dir.sheetRow;
-            BufferedImage pose = composite(
-                    legsSheet.getCroppedSprite(legsIdleCol, row),
-                    topSheet.getCroppedSprite(topIdleCol, row));
-            poses.put(dir, pose);
+
+            BufferedImage idleFrame = composite(
+                    legsSheet.getCroppedSprite(clamp(LEGS_COL_OFFSET, legsSheet.columns()), row),
+                    topSheet.getCroppedSprite(0, row));
+            idleAnimations.put(dir, new Animation(new BufferedImage[] { idleFrame }, 120));
+
+            BufferedImage[] walk = new BufferedImage[frames];
+            for (int i = 0; i < frames; i++) {
+                int topCol = clamp(i + LEGS_COL_OFFSET, topSheet.columns());
+                int legsCol = clamp(i + 2 * LEGS_COL_OFFSET, legsSheet.columns());
+                walk[i] = composite(
+                        legsSheet.getCroppedSprite(legsCol, row),
+                        topSheet.getCroppedSprite(topCol, row));
+            }
+            walkAnimations.put(dir, new Animation(walk, 120));
         }
     }
 
@@ -334,6 +353,9 @@ class Player {
             x = Math.max(half, Math.min(worldWidth - half, x));
             y = Math.max(half, Math.min(worldHeight - half, y));
         }
+
+        Animation anim = moving ? walkAnimations.get(facing) : idleAnimations.get(facing);
+        anim.update(deltaMillis);
     }
 
     /** Chooses the dominant facing from the movement vector (8-dir input -> 4-dir art). */
@@ -350,7 +372,7 @@ class Player {
      * map-image space.
      */
     public void draw(Graphics2D g, double scale, int offsetX, int offsetY) {
-        BufferedImage frame = poses.get(facing);
+        BufferedImage frame = (moving ? walkAnimations.get(facing) : idleAnimations.get(facing)).currentFrame();
         int drawSize = (int) Math.round(spriteDrawSize * scale);
         int half = drawSize / 2;
         int sx = offsetX + (int) Math.round(x * scale) - half;
