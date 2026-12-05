@@ -20,10 +20,12 @@ public class GamePanel extends JPanel {
     private final BufferedImage mapImage;
 
     public GamePanel(String mapPath) {
+        this(mapPath, new Dimension(1100, 850));
+    }
+
+    public GamePanel(String mapPath, Dimension displaySize) {
         this.mapImage = loadMap(mapPath);
-        if (mapImage != null) {
-            setPreferredSize(new Dimension(mapImage.getWidth(), mapImage.getHeight()));
-        }
+        setPreferredSize(displaySize);
         setBackground(java.awt.Color.BLACK);
     }
 
@@ -49,10 +51,23 @@ public class GamePanel extends JPanel {
         }
         Graphics2D g2d = (Graphics2D) g.create();
         g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
-                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+                RenderingHints.VALUE_INTERPOLATION_BILINEAR);
         g2d.setRenderingHint(RenderingHints.KEY_RENDERING,
                 RenderingHints.VALUE_RENDER_QUALITY);
-        g2d.drawImage(mapImage, 0, 0, null);
+
+        int panelW = getWidth();
+        int panelH = getHeight();
+        int imgW = mapImage.getWidth();
+        int imgH = mapImage.getHeight();
+
+        // Scale to fit while preserving aspect ratio, then center.
+        double scale = Math.min((double) panelW / imgW, (double) panelH / imgH);
+        int drawW = (int) Math.round(imgW * scale);
+        int drawH = (int) Math.round(imgH * scale);
+        int x = (panelW - drawW) / 2;
+        int y = (panelH - drawH) / 2;
+
+        g2d.drawImage(mapImage, x, y, drawW, drawH, null);
         g2d.dispose();
     }
 
