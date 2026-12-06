@@ -338,6 +338,13 @@ class Player {
     /** True while the attack animation is playing; movement is locked during it. */
     private boolean attacking = false;
 
+    /**
+     * Latched for one frame when a new swing begins, so the game loop can run the
+     * melee hit-check exactly once per attack press (consumed via {@link
+     * #consumeAttackStart()}).
+     */
+    private boolean attackJustStarted = false;
+
     private final int spriteDrawSize;
 
     /**
@@ -426,6 +433,7 @@ class Player {
         // Trigger a new attack on a fresh E press (when not already attacking).
         if (!attacking && input.consumeAttack()) {
             attacking = true;
+            attackJustStarted = true;
             attackAnimations.get(facing).reset();
         }
 
@@ -496,6 +504,16 @@ class Player {
         return facing;
     }
 
+    /**
+     * Returns true exactly once per swing: the frame the attack begins. The game
+     * loop uses this to fire the melee hit-check.
+     */
+    public boolean consumeAttackStart() {
+        boolean v = attackJustStarted;
+        attackJustStarted = false;
+        return v;
+    }
+
     public boolean isMoving() {
         return moving;
     }
@@ -564,6 +582,20 @@ class Enemy {
     private final int spriteDrawSize;
 
     /**
+     * Remaining time (ms) of the red hit-flash. While > 0 the zombie sprite is
+     * tinted red. Set by {@link #takeHit(float, float)}.
+     */
+    private int flashMillis = 0;
+    private static final int FLASH_DURATION = 180;
+
+    /**
+     * 2D pixel-art blood particles spawned on a hit. Positions are in map-image
+     * pixel space (same as the zombie centre) so they transform with the scene.
+     */
+    private final java.util.List<BloodParticle> blood = new java.util.ArrayList<>();
+    private final java.util.Random bloodRandom = new java.util.Random();
+
+    /**
      * The player centre this zombie chases, and the world bounds. Passed in via
      * update() each frame so the enemy can steer and clamp itself.
      */
@@ -600,6 +632,15 @@ class Enemy {
         return state == State.DEATH;
     }
 
+    /** Centre position in map-image pixel space (same convention as Player). */
+    public float getX() {
+        return x;
+    }
+
+    public float getY() {
+        return y;
+    }
+
     /** Begins the death animation; the zombie stops chasing once dead. */
     public void kill() {
         if (state == State.DEATH) {
@@ -610,10 +651,117 @@ class Enemy {
     }
 
     /**
+     * Registers a melee hit: flashes the zombie red, plays the one-shot hit
+     * animation (interrupting whatever it was doing, except death), and spawns a
+     * burst of 2D pixel-art blood at the given world point. No health/death logic
+     * is applied yet.
+     *
+     * @param sourceX world x the blow came from (player centre), used to bias the
+     *                blood spray direction
+     * @param sourceY world y the blow came from
+     */
+    public void takeHit(float sourceX, float sourceY) {
+        if (state == State.DEATH) {
+            return;
+        }
+        state = State.HIT;
+        Animation h = facingLeft ? hitLeft : hitRight;
+        h.reset();
+        flashMillis = FLASH_DURATION;
+        spawnBlood(sourceX, sourceY);
+    }
+
+    /** Spawns a short-lived pixel-art blood spray biased away from the blow source. */
+    private void spawnBlood(float sourceX, float sourceY) {
+        // Spray roughly along the hit direction (away from the attacker), fanned out.
+        float dirX = x - sourceX;
+        float dirY = y - sourceY;
+        float len = (float) Math.sqrt(dirX * dirX + dirY * dirY);
+        if (len < 1e-3f) {
+            dirX = facingLeft ? -1f : 1f;
+            dirY = 0f;
+        } else {
+            dirX /= len;
+            dirY /= len;
+        }
+        int drops = 12 + bloodRandom.nextInt(6);
+        for (int i = 0; i < drops; i++) {
+            // Fan the velocity around the hit direction by up to ~60 degrees.
+            double spread = (bloodRandom.nextDouble() - 0.5) * (Math.PI / 1.5);
+            double cos = Math.cos(spread);
+            double sin = Math.sin(spread);
+            float vx = (float) (dirX * cos - dirY * sin);
+            float vy = (float) (dirX * sin + dirY * cos);
+            float spd = 60f + bloodRandom.nextFloat() * 180f; // map px / second
+            vx *= spd;
+            vy *= spd;
+            // Mostly upward-outward pop, then gravity pulls it down.
+            vy -= 30f + bloodRandom.nextFloat() * 40f;
+            int life = 280 + bloodRandom.nextInt(220); // ms
+            int size = 2 + bloodRandom.nextInt(3); // source-art pixels (chunky)
+            blood.add(new BloodParticle(x, y - 6f, vx, vy, life, size));
+        }
+    }
+
+    /** Advances blood particles (and prunes dead ones) by the frame delta. */
+    private void updateBlood(long deltaMillis) {
+        float dt = deltaMillis / 1000f;
+        final float gravity = 520f; // px / s^2
+        for (int i = blood.size() - 1; i >= 0; i--) {
+            BloodParticle p = blood.get(i);
+            p.vy += gravity * dt;
+            p.x += p.vx * dt;
+            p.y += p.vy * dt;
+            p.life -= (int) deltaMillis;
+            if (p.life <= 0) {
+                blood.remove(i);
+            }
+        }
+    }
+
+    /**
+     * Returns a red-tinted copy of a sprite for the hit flash: opaque pixels are
+     * multiplied toward pure red while the alpha (silhouette) is preserved, so the
+     * flash reads as the actual sprite shape rather than a flat rectangle.
+     */
+    private static BufferedImage redTint(BufferedImage src) {
+        int w = src.getWidth();
+        int h = src.getHeight();
+        BufferedImage out = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
+        for (int py = 0; py < h; py++) {
+            for (int px = 0; px < w; px++) {
+                int argb = src.getRGB(px, py);
+                int a = (argb >>> 24) & 0xFF;
+                if (a == 0) {
+                    out.setRGB(px, py, 0);
+                    continue;
+                }
+                int r = (argb >>> 16) & 0xFF;
+                int g = (argb >>> 8) & 0xFF;
+                int b = argb & 0xFF;
+                // Brighten the red channel and crush green/blue but keep some shape
+                // via luminance so pixel detail remains visible while glowing red.
+                int lum = (r + g + b) / 3;
+                int nr = Math.min(255, 170 + lum / 2);
+                int ng = lum / 4;
+                int nb = lum / 4;
+                out.setRGB(px, py, (a << 24) | (nr << 16) | (ng << 8) | nb);
+            }
+        }
+        return out;
+    }
+
+    /**
      * Advances the zombie: steers toward the player, picks the matching animation,
      * and plays it. When one-shot states (hit/death) finish, it returns to idle.
      */
     public void update(long deltaMillis, Player player, int worldWidth, int worldHeight) {
+        // Visual effects tick regardless of state.
+        if (flashMillis > 0) {
+            flashMillis -= (int) deltaMillis;
+        }
+        updateBlood(deltaMillis);
+
         if (state == State.DEATH) {
             Animation d = facingLeft ? deathLeft : deathRight;
             d.update(deltaMillis);
@@ -688,11 +836,35 @@ class Enemy {
     public void draw(Graphics2D g, double scale, int offsetX, int offsetY) {
         Animation a = currentAnimation();
         BufferedImage frame = a.currentFrame();
+        // While flashing red, draw the tinted silhouette instead of the raw sprite.
+        if (flashMillis > 0) {
+            frame = redTint(frame);
+        }
         int drawSize = (int) Math.round(spriteDrawSize * scale);
         int half = drawSize / 2;
         int sx = offsetX + (int) Math.round(x * scale) - half;
         int sy = offsetY + (int) Math.round(y * scale) - half;
         g.drawImage(frame, sx, sy, drawSize, drawSize, null);
+    }
+
+    /**
+     * Draws the blood particles as chunky axis-aligned squares in panel space.
+     * Uses NEAREST_NEIGHBOR-friendly plain fills so they stay crisp pixel art.
+     * Call after the sprites so the spray reads as on top of the zombie.
+     */
+    public void drawBlood(Graphics2D g, double scale, int offsetX, int offsetY) {
+        if (blood.isEmpty()) {
+            return;
+        }
+        for (BloodParticle p : blood) {
+            int size = Math.max(1, (int) Math.round(p.size * scale));
+            int px = offsetX + (int) Math.round(p.x * scale) - size / 2;
+            int py = offsetY + (int) Math.round(p.y * scale) - size / 2;
+            // Darken slightly as the particle ages for a bit of depth.
+            int fade = Math.max(120, Math.min(255, (int) (255f * p.life / p.maxLife)));
+            g.setColor(new java.awt.Color(170, 12, 18, fade));
+            g.fillRect(px, py, size, size);
+        }
     }
 
     private Animation currentAnimation() {
@@ -704,6 +876,31 @@ class Enemy {
             case IDLE:
             default:     return facingLeft ? idleLeft : idleRight;
         }
+    }
+}
+
+/**
+ * A single short-lived 2D pixel-art blood droplet. Positions and velocities are
+ * in map-image pixel space (the same units as sprite centres) so they transform
+ * with the scene. {@code size} is in source-art pixels (rendered chunky).
+ */
+class BloodParticle {
+    float x;
+    float y;
+    float vx;
+    float vy;
+    int life;
+    final int maxLife;
+    final int size;
+
+    BloodParticle(float x, float y, float vx, float vy, int lifeMillis, int size) {
+        this.x = x;
+        this.y = y;
+        this.vx = vx;
+        this.vy = vy;
+        this.life = lifeMillis;
+        this.maxLife = lifeMillis;
+        this.size = size;
     }
 }
 
@@ -843,6 +1040,7 @@ class GamePanel extends JPanel implements Runnable {
                 if (enemy != null) {
                     enemy.update(deltaMillis, player, mapImage.getWidth(), mapImage.getHeight());
                 }
+                resolveMelee();
             }
             repaint();
 
@@ -856,6 +1054,48 @@ class GamePanel extends JPanel implements Runnable {
                     running = false;
                 }
             }
+        }
+    }
+
+    /**
+     * Center-to-center distance (map px) within which the player's melee swing can
+     * connect. Kept close to the zombie's own striking distance so combat feels
+     * reciprocal.
+     */
+    private static final float MELEE_RANGE = 120f;
+
+    /**
+     * Runs the player's melee hit-check for the frame the swing starts. If the
+     * enemy is dead it is skipped. Otherwise, any enemy within {@link #MELEE_RANGE}
+     * AND in front of the player's facing is put into its hit state (red flash +
+     * blood). Only distance + facing are used for now; there is no health or death.
+     */
+    private void resolveMelee() {
+        if (enemy == null || player == null || !player.consumeAttackStart()) {
+            return;
+        }
+        float dx = enemy.getX() - player.getX();
+        float dy = enemy.getY() - player.getY();
+        float dist = (float) Math.sqrt(dx * dx + dy * dy);
+        if (dist > MELEE_RANGE) {
+            return;
+        }
+        // Require the zombie to be in front of the player's facing so a swing only
+        // hits what the player is actually pointing at (single enemy for now).
+        if (!isInFront(dx, dy, player.getFacing())) {
+            return;
+        }
+        enemy.takeHit(player.getX(), player.getY());
+    }
+
+    /** True when the offset (dx, dy) from player to target lies within a ~180° cone. */
+    private static boolean isInFront(float dx, float dy, Direction facing) {
+        switch (facing) {
+            case DOWN:  return dy > 0f && dy >= Math.abs(dx);
+            case UP:    return dy < 0f && -dy >= Math.abs(dx);
+            case LEFT:  return dx < 0f && -dx >= Math.abs(dy);
+            case RIGHT: return dx > 0f && dx >= Math.abs(dy);
+            default:    return true;
         }
     }
 
@@ -899,6 +1139,10 @@ class GamePanel extends JPanel implements Runnable {
             if (player != null) {
                 player.draw(g2d, scale, offsetX, offsetY);
             }
+        }
+        // Blood spray sits on top of everything so it reads as foreground gore.
+        if (enemy != null) {
+            enemy.drawBlood(g2d, scale, offsetX, offsetY);
         }
 
         if (showCoords) {
