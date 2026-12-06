@@ -419,6 +419,12 @@ class Player {
     private boolean hurting = false;
 
     /**
+     * Latched for one frame when the player takes damage, so the game loop can fire a
+     * red screen-edge flash exactly once per hit (consumed via {@link #consumeHitFlash()}).
+     */
+    private boolean hitFlashLatch = false;
+
+    /**
      * Builds the player from two layered sheets whose grids are NOT the same:
      * the legs/bottom (scientist.png) is composited underneath and the upper-body
      * top (scientist_top.png) over it. Each facing has its OWN explicit tile lists,
@@ -773,11 +779,35 @@ class Player {
             dead = true;
             attacking = false;
             blocking = false;
+            hurting = false;
             moving = false;
             flickerMillis = DEATH_FLICKER_DURATION;
             flickerClock = 0;
             deathAnimations.get(facing).reset();
+        } else {
+            // Survived the hit: play the flinch pose (only when not mid-swing).
+            if (!attacking) {
+                hurting = true;
+                hurtAnimations.get(facing).reset();
+            }
         }
+    }
+
+    /** Remaining time (ms) of the on-death body flicker (>0 while the corpse blinks). */
+    public int getDeathFlickerMillis() {
+        return flickerMillis;
+    }
+
+    /** True (once) if a hit just landed this frame; consumed by the game loop. */
+    public boolean consumeHitFlash() {
+        boolean v = hitFlashLatch;
+        hitFlashLatch = false;
+        return v;
+    }
+
+    /** Health as a 0..1 ratio, used to scale the red damage vignette. */
+    public float getHealthRatio() {
+        return health / (float) MAX_HEALTH;
     }
 
     /** Centre position in map-image pixel space. */
@@ -1427,6 +1457,21 @@ class GamePanel extends JPanel implements Runnable {
     private volatile int mousePanelX = -1;
     private volatile int mousePanelY = -1;
 
+    /**
+     * Damage feedback overlays. {@code hitFlashMillis} drives a quick red screen-edge
+     * flash on each hit; the redder full-frame vignette scales with missing health.
+     * The heart-pop frames + {@code deathOverlayMillis} drive the on-death red screen
+     * and centered "life lost" heart animation.
+     */
+    private static final int HIT_FLASH_DURATION = 380;
+    private int hitFlashMillis = 0;
+    private final java.util.List<BufferedImage> heartFrames = new java.util.ArrayList<>();
+    private static final int HEART_FRAME_MS = 110;
+    private int deathOverlayMillis = 0;
+    private static final int DEATH_FADE_IN_MS = 700;
+    /** Delay after the death flicker ends before the heart pops (ms). */
+    private static final int HEART_START_DELAY = 300;
+
     public GamePanel(String mapPath, Player player) {
         this(mapPath, new Dimension(1100, 850), player, null);
     }
@@ -1488,6 +1533,54 @@ class GamePanel extends JPanel implements Runnable {
                 }
             }
         });
+
+        loadHeartFrames();
+    }
+
+    /**
+     * Loads the 8-frame heart-pop strip (assets/sprites/heart_pop_strip8.png, 768x96 =
+     * 8 tiles of 96x96) used for the on-death "life lost" animation. Best-effort: if the
+     * file is missing the death screen still shows the red overlay, just without hearts.
+     */
+    private void loadHeartFrames() {
+        try {
+            BufferedImage strip = ImageIO.read(new File(Main.SPRITE_DIR + "/heart_pop_strip8.png"));
+            if (strip == null) {
+                return;
+            }
+            int frameW = strip.getWidth() / 8;
+            for (int i = 0; i < 8; i++) {
+                BufferedImage tile = new BufferedImage(frameW, strip.getHeight(), BufferedImage.TYPE_INT_ARGB);
+                Graphics2D g = tile.createGraphics();
+                g.drawImage(strip, 0, 0, frameW, strip.getHeight(),
+                        i * frameW, 0, (i + 1) * frameW, strip.getHeight(), null);
+                g.dispose();
+                heartFrames.add(tile);
+            }
+        } catch (IOException e) {
+            System.err.println("Heart pop strip not loaded: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Advances the screen-overlay timers: triggers the red edge-flash pulse when the
+     * player was just hit, decays it, and starts/advances the on-death overlay once the
+     * death-flicker finishes (so the red screen + heart pop appear AFTER the corpse blinks).
+     */
+    private void tickOverlays(long deltaMillis) {
+        if (player.consumeHitFlash()) {
+            hitFlashMillis = HIT_FLASH_DURATION;
+        }
+        if (hitFlashMillis > 0) {
+            hitFlashMillis -= (int) deltaMillis;
+            if (hitFlashMillis < 0) {
+                hitFlashMillis = 0;
+            }
+        }
+        if (player.isDead() && player.getDeathFlickerMillis() <= 0) {
+            // Flicker window finished: begin (0 -> 1) then accumulate the overlay clock.
+            deathOverlayMillis = deathOverlayMillis == 0 ? 1 : deathOverlayMillis + (int) deltaMillis;
+        }
     }
 
     private BufferedImage loadMap(String path) {
@@ -1534,6 +1627,7 @@ class GamePanel extends JPanel implements Runnable {
                 }
                 resolveMelee();
                 resolveBlock();
+                tickOverlays(deltaMillis);
             }
             repaint();
 
@@ -1681,10 +1775,132 @@ class GamePanel extends JPanel implements Runnable {
             player.drawBlockFx(g2d, scale, offsetX, offsetY);
         }
 
+        // Screen-space damage feedback: a red edge outline that flashes on each hit and a
+        // redder vignette/tone as health drops. Drawn over the scene but under the HUD.
+        if (player != null) {
+            paintDamageVignette(g2d, panelW, panelH);
+        }
+        // On-death semi-transparent red screen with the centered heart-pop animation.
+        if (player != null && deathOverlayMillis > 0) {
+            paintDeathScreen(g2d, panelW, panelH);
+        }
+
         if (showCoords) {
             paintCoordOverlay(g2d, panelW, panelH);
         }
         g2d.dispose();
+    }
+
+    /**
+     * Draws the damage vignette: a translucent red radial that is clear in the middle and
+     * red at the screen edges. The edge strength scales with missing health (so the screen
+     * reads redder as the survivor is hurt), and spikes briefly via {@code hitFlashMillis}
+     * each time a hit lands. A faint full-frame red tint also grows with missing health.
+     */
+    private void paintDamageVignette(Graphics2D g2d, int panelW, int panelH) {
+        float missing = 1f - player.getHealthRatio();           // 0 (full) -> 1 (near dead)
+        float flash = hitFlashMillis > 0 ? hitFlashMillis / (float) HIT_FLASH_DURATION : 0f;
+
+        // A persistent low-health red tone over the whole frame (capped so it stays readable).
+        int tintAlpha = (int) (55f * missing);
+        if (tintAlpha > 0) {
+            g2d.setColor(new java.awt.Color(150, 0, 0, tintAlpha));
+            g2d.fillRect(0, 0, panelW, panelH);
+        }
+
+        // Edge vignette: clear centre -> red rim. Rim alpha rises with missing health and
+        // the on-hit flash.
+        float cx = panelW / 2f;
+        float cy = panelH / 2f;
+        float radius = (float) (Math.hypot(panelW, panelH) / 2.0);
+        int edgeAlpha = (int) Math.min(220f, 70f * missing + 170f * flash + 25f);
+        java.awt.Color clear = new java.awt.Color(190, 0, 0, 0);
+        java.awt.Color rim = new java.awt.Color(190, 0, 0, edgeAlpha);
+        java.awt.MultipleGradientPaint paint = new java.awt.RadialGradientPaint(
+                cx, cy, radius, new float[] { 0.45f, 1f }, new java.awt.Color[] { clear, rim });
+        g2d.setPaint(paint);
+        g2d.fillRect(0, 0, panelW, panelH);
+
+        // Crisp red outline while the hit flash is active, to sell the impact edge.
+        if (flash > 0f) {
+            g2d.setColor(new java.awt.Color(255, 40, 40, (int) (200f * flash)));
+            int thickness = 6 + (int) Math.round(10f * flash);
+            for (int i = 0; i < thickness; i++) {
+                g2d.drawRect(i, i, panelW - 1 - i * 2, panelH - 1 - i * 2);
+            }
+        }
+    }
+
+    /**
+     * Draws the on-death screen: a semi-transparent red wash that fades in, then the
+     * heart-pop strip plays big in the centre once the corpse's flicker finishes. Adds a
+     * radial glow, an overshoot "pop" scale and an expanding shockwave ring for flair.
+     */
+    private void paintDeathScreen(Graphics2D g2d, int panelW, int panelH) {
+        // Fade the red wash in over DEATH_FADE_IN_MS, then hold.
+        float fade = Math.min(1f, deathOverlayMillis / (float) DEATH_FADE_IN_MS);
+        g2d.setColor(new java.awt.Color(120, 0, 0, (int) (150f * fade)));
+        g2d.fillRect(0, 0, panelW, panelH);
+
+        if (heartFrames.isEmpty()) {
+            return;
+        }
+        int heartElapsed = deathOverlayMillis - HEART_START_DELAY;
+        if (heartElapsed < 0) {
+            return; // wait for the flicker + small delay before the heart pops
+        }
+
+        int frameIdx = Math.min(heartFrames.size() - 1, heartElapsed / HEART_FRAME_MS);
+        BufferedImage heart = heartFrames.get(frameIdx);
+
+        float cx = panelW / 2f;
+        float cy = panelH / 2f;
+        float base = Math.min(panelW, panelH) * 0.34f;
+
+        // Overshoot "pop" scale in the first ~420ms, then a gentle idle pulse.
+        float appear = Math.min(1f, heartElapsed / 420f);
+        float scale = easeOutBack(appear);
+        if (appear >= 1f) {
+            scale *= 1f + 0.04f * (float) Math.sin((heartElapsed - 420f) / 260f);
+        }
+        float size = base * scale;
+        if (size < 1f) {
+            size = 1f;
+        }
+
+        // Soft glow behind the heart.
+        float glowR = size * 0.95f;
+        java.awt.Color glowClear = new java.awt.Color(255, 120, 120, 0);
+        java.awt.Color glow = new java.awt.Color(255, 90, 90, (int) (150f * appear));
+        g2d.setPaint(new java.awt.RadialGradientPaint(cx, cy, Math.max(1f, glowR),
+                new float[] { 0f, 1f }, new java.awt.Color[] { glow, glowClear }));
+        g2d.fill(new java.awt.geom.Ellipse2D.Float(cx - glowR, cy - glowR, glowR * 2, glowR * 2));
+
+        // Expanding shockwave ring for the first ~700ms.
+        if (heartElapsed < 700) {
+            float ringP = heartElapsed / 700f;
+            float ringR = size * (0.6f + 1.2f * ringP);
+            int ringA = (int) (180f * (1f - ringP));
+            g2d.setColor(new java.awt.Color(255, 210, 210, ringA));
+            g2d.setStroke(new java.awt.BasicStroke(Math.max(2f, size * 0.04f * (1f - ringP) + 1f)));
+            g2d.drawOval((int) (cx - ringR), (int) (cy - ringR), (int) (ringR * 2), (int) (ringR * 2));
+        }
+
+        // The heart itself, crisp pixel art (nearest-neighbour) centred.
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        g2d.drawImage(heart, (int) (cx - size / 2f), (int) (cy - size / 2f),
+                (int) size, (int) size, null);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+    }
+
+    /** Back-easing for the heart's overshoot "pop" (grows past 1 then settles). */
+    private static float easeOutBack(float x) {
+        final float c1 = 1.70158f;
+        final float c3 = c1 + 1f;
+        float p = x - 1f;
+        return 1f + c3 * p * p * p + c1 * p * p;
     }
 
     /**
