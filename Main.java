@@ -579,7 +579,7 @@ class Enemy {
     private static final int ATTACK_FIRST = 16, ATTACK_LAST = 29;
     private static final int WALK_FIRST = 30,  WALK_LAST = 39;
 
-    private enum State { IDLE, WALK, ATTACK, HIT, DEATH }
+    private enum State { IDLE, WALK, ATTACK, HIT, DEATH, RECOIL }
 
     private final Animation idleRight;
     private final Animation walkRight;
@@ -601,6 +601,20 @@ class Enemy {
      * TEST: 100f => the zombie stops ~100px from the player centre to attack.
      */
     private static final float ATTACK_RANGE = 80f;
+
+    /**
+     * Personal-space tuning for the back-off behaviour. If the player crowds the
+     * zombie closer than {@code BACKOFF_TRIGGER}, the zombie stops attacking and
+     * shuffles backward (facing the player, playing the walk cycle) until the gap
+     * reopens to {@code BACKOFF_RELEASE}, then it re-engages. Both values are kept
+     * under ATTACK_RANGE (80) so the zombie still strikes at the normal gap and only
+     * gives ground when the player is essentially on top of it.
+     */
+    private static final float BACKOFF_TRIGGER = 52f;
+    private static final float BACKOFF_RELEASE = 66f;
+
+    /** Backward shuffle speed during a back-off (map px/s); a bit livelier than the chase. */
+    private float backoffSpeed = 130f;
 
     private State state = State.IDLE;
     private boolean facingLeft = false;
@@ -676,6 +690,13 @@ class Enemy {
     /** Approximate body half-width (map px) used to keep the zombie from overlapping. */
     public float getBodyRadius() {
         return BODY_RADIUS;
+    }
+
+    /** Centre-to-centre distance (map px) from this zombie to the given player. */
+    private float distanceTo(Player other) {
+        float ddx = other.getX() - x;
+        float ddy = other.getY() - y;
+        return (float) Math.sqrt(ddx * ddx + ddy * ddy);
     }
 
     /**
@@ -825,13 +846,45 @@ class Enemy {
             return;
         }
         if (state == State.ATTACK) {
-            Animation atk = facingLeft ? attackLeft : attackRight;
-            atk.update(deltaMillis);
-            // One-shot: return to idle once the swing finishes, so the zombie can
-            // re-approach and attack again.
-            if (atk.isFinished()) {
-                state = State.IDLE;
+            // If the player has crowded right on top of us (closer than personal
+            // space), break out of the swing and shuffle backward to reopen the gap.
+            if (player != null && distanceTo(player) <= BACKOFF_TRIGGER) {
+                state = State.RECOIL;
+                // fall through to the RECOIL handler below this frame
+            } else {
+                Animation atk = facingLeft ? attackLeft : attackRight;
+                atk.update(deltaMillis);
+                // One-shot: return to idle once the swing finishes, so the zombie can
+                // re-approach and attack again.
+                if (atk.isFinished()) {
+                    state = State.IDLE;
+                }
+                return;
             }
+        }
+
+        // Back-off: keep facing the player and walk backwards (using the walk cycle)
+        // until enough room has reopened, then resume normal behaviour. The player is
+        // never pushed; only the zombie gives ground.
+        if (state == State.RECOIL) {
+            float rdx = player.getX() - x;
+            float rdy = player.getY() - y;
+            float rdist = (float) Math.sqrt(rdx * rdx + rdy * rdy);
+            // Still look at the player while retreating.
+            facingLeft = rdx < 0f;
+
+            if (rdist >= BACKOFF_RELEASE) {
+                state = State.IDLE; // room restored; the chase will re-engage next frame
+            } else if (rdist > 1f) {
+                // Step directly away from the player.
+                float dt = deltaMillis / 1000f;
+                x -= (rdx / rdist) * backoffSpeed * dt;
+                y -= (rdy / rdist) * backoffSpeed * dt;
+                int half = spriteDrawSize / 2;
+                x = Math.max(half, Math.min(worldWidth - half, x));
+                y = Math.max(half, Math.min(worldHeight - half, y));
+            }
+            (facingLeft ? walkLeft : walkRight).update(deltaMillis);
             return;
         }
 
@@ -922,6 +975,9 @@ class Enemy {
             case HIT:    return facingLeft ? hitLeft : hitRight;
             case ATTACK: return facingLeft ? attackLeft : attackRight;
             case WALK:   return facingLeft ? walkLeft : walkRight;
+            // A back-off reuses the walk cycle (the zombie "faces" the player and
+            // shuffles in reverse), so RECOIL animates exactly like WALK.
+            case RECOIL: return facingLeft ? walkLeft : walkRight;
             case IDLE:
             default:     return facingLeft ? idleLeft : idleRight;
         }
@@ -1088,9 +1144,6 @@ class GamePanel extends JPanel implements Runnable {
                 player.update(deltaMillis, input, mapImage.getWidth(), mapImage.getHeight());
                 if (enemy != null) {
                     enemy.update(deltaMillis, player, mapImage.getWidth(), mapImage.getHeight());
-                    // Push the player and zombie apart so neither can walk over the
-                    // other. Runs after both have moved so it corrects any overlap.
-                    resolveBodyCollision();
                 }
                 resolveMelee();
             }
@@ -1107,47 +1160,6 @@ class GamePanel extends JPanel implements Runnable {
                 }
             }
         }
-    }
-
-    /**
-     * Resolves the player and zombie as two solid circles so neither can walk over
-     * (or through) the other. If their bodies overlap, they are pushed apart along
-     * the line joining their centres, each moving half the overlap, so the lighter
-     * looking zombie never gets shoved out of the way and the player never burrows
-     * into it. Runs every frame after both have updated their positions.
-     */
-    private void resolveBodyCollision() {
-        if (player == null || enemy == null) {
-            return;
-        }
-        float dx = enemy.getX() - player.getX();
-        float dy = enemy.getY() - player.getY();
-        float dist = (float) Math.sqrt(dx * dx + dy * dy);
-        float minDist = player.getBodyRadius() + enemy.getBodyRadius();
-        if (dist >= minDist) {
-            return;
-        }
-
-        // Normalised separation direction. If the centres coincide exactly, fall
-        // back to pushing vertically so there is always a well-defined direction.
-        float nx;
-        float ny;
-        if (dist < 1e-3f) {
-            nx = 0f;
-            ny = 1f;
-            dist = 0f;
-        } else {
-            nx = dx / dist;
-            ny = dy / dist;
-        }
-
-        // Split the overlap evenly between the two bodies.
-        float overlap = minDist - dist;
-        float half = overlap / 2f;
-        int w = mapImage.getWidth();
-        int h = mapImage.getHeight();
-        player.pushApart(-nx * half, -ny * half, w, h);
-        enemy.pushApart(nx * half, ny * half, w, h);
     }
 
     /**
