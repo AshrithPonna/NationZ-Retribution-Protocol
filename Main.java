@@ -332,6 +332,13 @@ class Player {
     /** Movement speed in map-image pixels per second. */
     private float speed = 320f;
 
+    /**
+     * Body half-width (map px) used by the collision resolver to stop the player
+     * from walking through the zombie. Tuned a bit smaller than the sprite so the
+     * silhouettes can slightly overlap at the edges while still feeling solid.
+     */
+    private static final float BODY_RADIUS = 36f;
+
     private Direction facing = Direction.DOWN;
     private boolean moving = false;
 
@@ -526,6 +533,24 @@ class Player {
     public float getY() {
         return y;
     }
+
+    /** Approximate body half-width (map px) used to keep the player from overlapping. */
+    public float getBodyRadius() {
+        return BODY_RADIUS;
+    }
+
+    /**
+     * Offsets the player's centre by (dx, dy) and re-clamps it inside the world.
+     * Used by the collision resolver to push the player out of the zombie (and any
+     * future solid), so the two never occupy the same space.
+     */
+    public void pushApart(float dx, float dy, int worldWidth, int worldHeight) {
+        x += dx;
+        y += dy;
+        int half = spriteDrawSize / 2;
+        x = Math.max(half, Math.min(worldWidth - half, x));
+        y = Math.max(half, Math.min(worldHeight - half, y));
+    }
 }
 
 /**
@@ -580,6 +605,13 @@ class Enemy {
     private State state = State.IDLE;
     private boolean facingLeft = false;
     private final int spriteDrawSize;
+
+    /**
+     * Body half-width (map px) for the collision resolver. The player's radius is
+     * the same, so two bodies stop about 72px apart. This is intentionally kept
+     * just under ATTACK_RANGE (80px) so the zombie can still close in and swing.
+     */
+    private static final float BODY_RADIUS = 36f;
 
     /**
      * Remaining time (ms) of the red hit-flash. While > 0 the zombie sprite is
@@ -639,6 +671,23 @@ class Enemy {
 
     public float getY() {
         return y;
+    }
+
+    /** Approximate body half-width (map px) used to keep the zombie from overlapping. */
+    public float getBodyRadius() {
+        return BODY_RADIUS;
+    }
+
+    /**
+     * Offsets the zombie's centre by (dx, dy) and re-clamps it inside the world.
+     * Used by the collision resolver to push the zombie out of the player.
+     */
+    public void pushApart(float dx, float dy, int worldWidth, int worldHeight) {
+        x += dx;
+        y += dy;
+        int half = spriteDrawSize / 2;
+        x = Math.max(half, Math.min(worldWidth - half, x));
+        y = Math.max(half, Math.min(worldHeight - half, y));
     }
 
     /** Begins the death animation; the zombie stops chasing once dead. */
@@ -1039,6 +1088,9 @@ class GamePanel extends JPanel implements Runnable {
                 player.update(deltaMillis, input, mapImage.getWidth(), mapImage.getHeight());
                 if (enemy != null) {
                     enemy.update(deltaMillis, player, mapImage.getWidth(), mapImage.getHeight());
+                    // Push the player and zombie apart so neither can walk over the
+                    // other. Runs after both have moved so it corrects any overlap.
+                    resolveBodyCollision();
                 }
                 resolveMelee();
             }
@@ -1055,6 +1107,47 @@ class GamePanel extends JPanel implements Runnable {
                 }
             }
         }
+    }
+
+    /**
+     * Resolves the player and zombie as two solid circles so neither can walk over
+     * (or through) the other. If their bodies overlap, they are pushed apart along
+     * the line joining their centres, each moving half the overlap, so the lighter
+     * looking zombie never gets shoved out of the way and the player never burrows
+     * into it. Runs every frame after both have updated their positions.
+     */
+    private void resolveBodyCollision() {
+        if (player == null || enemy == null) {
+            return;
+        }
+        float dx = enemy.getX() - player.getX();
+        float dy = enemy.getY() - player.getY();
+        float dist = (float) Math.sqrt(dx * dx + dy * dy);
+        float minDist = player.getBodyRadius() + enemy.getBodyRadius();
+        if (dist >= minDist) {
+            return;
+        }
+
+        // Normalised separation direction. If the centres coincide exactly, fall
+        // back to pushing vertically so there is always a well-defined direction.
+        float nx;
+        float ny;
+        if (dist < 1e-3f) {
+            nx = 0f;
+            ny = 1f;
+            dist = 0f;
+        } else {
+            nx = dx / dist;
+            ny = dy / dist;
+        }
+
+        // Split the overlap evenly between the two bodies.
+        float overlap = minDist - dist;
+        float half = overlap / 2f;
+        int w = mapImage.getWidth();
+        int h = mapImage.getHeight();
+        player.pushApart(-nx * half, -ny * half, w, h);
+        enemy.pushApart(nx * half, ny * half, w, h);
     }
 
     /**
