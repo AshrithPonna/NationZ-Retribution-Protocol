@@ -236,9 +236,18 @@ class KeyInput implements KeyListener {
 
     private final Set<Integer> pressed = new HashSet<>();
 
+    /**
+     * Latched flag set when the attack key (E) is pressed. The game loop consumes it
+     * once per press via {@link #consumeAttack()} so holding E does not auto-repeat.
+     */
+    private volatile boolean attackQueued = false;
+
     @Override
     public void keyPressed(KeyEvent e) {
         pressed.add(e.getKeyCode());
+        if (e.getKeyCode() == KeyEvent.VK_E) {
+            attackQueued = true;
+        }
     }
 
     @Override
@@ -274,6 +283,16 @@ class KeyInput implements KeyListener {
         return moveX() != 0f || moveY() != 0f;
     }
 
+    /**
+     * Returns true exactly once per E keypress: reads and clears the latched attack
+     * request. Drives the player's attack trigger from the game loop.
+     */
+    public boolean consumeAttack() {
+        boolean a = attackQueued;
+        attackQueued = false;
+        return a;
+    }
+
     public void clear() {
         pressed.clear();
     }
@@ -300,6 +319,12 @@ class Player {
 
     private final Map<Direction, Animation> walkAnimations = new EnumMap<>(Direction.class);
     private final Map<Direction, Animation> idleAnimations = new EnumMap<>(Direction.class);
+    /**
+     * One-shot attack per facing: columns 1 and 2 (the 2nd and 3rd columns) of the
+     * top sheet, composited over the legs' standing frame so the lower body stays
+     * planted while the upper body swings. Triggered by the E key.
+     */
+    private final Map<Direction, Animation> attackAnimations = new EnumMap<>(Direction.class);
 
     private float x;
     private float y;
@@ -309,6 +334,9 @@ class Player {
 
     private Direction facing = Direction.DOWN;
     private boolean moving = false;
+
+    /** True while the attack animation is playing; movement is locked during it. */
+    private boolean attacking = false;
 
     private final int spriteDrawSize;
 
@@ -361,6 +389,18 @@ class Player {
             }
             walkAnimations.put(dir, new Animation(walk, 120));
             idleAnimations.put(dir, new Animation(new BufferedImage[] { walk[0] }, 120));
+
+            // Attack (E): the 2nd and 3rd columns (c1, c2) of the top sheet for this
+            // facing, layered over the legs' standing frame (bottom column 1) so the
+            // lower body stays planted during the swing. One-shot, then returns to
+            // idle. Idle/walk art above is left untouched.
+            int row = top[0][0];
+            BufferedImage standingLegs = legsSheet.getCroppedSprite(1, bottom[0][0]);
+            BufferedImage[] attack = new BufferedImage[] {
+                    composite(standingLegs, topSheet.getCroppedSprite(1, row)),
+                    composite(standingLegs, topSheet.getCroppedSprite(2, row)),
+            };
+            attackAnimations.put(dir, new Animation(attack, 110, false));
         }
     }
 
@@ -382,6 +422,22 @@ class Player {
     }
 
     public void update(long deltaMillis, KeyInput input, int worldWidth, int worldHeight) {
+        // Trigger a new attack on a fresh E press (when not already attacking).
+        if (!attacking && input.consumeAttack()) {
+            attacking = true;
+            attackAnimations.get(facing).reset();
+        }
+
+        // While attacking, lock movement and just advance the one-shot swing.
+        if (attacking) {
+            Animation atk = attackAnimations.get(facing);
+            atk.update(deltaMillis);
+            if (atk.isFinished()) {
+                attacking = false;
+            }
+            return;
+        }
+
         float mx = input.moveX();
         float my = input.moveY();
         moving = (mx != 0f || my != 0f);
@@ -422,7 +478,12 @@ class Player {
      * map-image space.
      */
     public void draw(Graphics2D g, double scale, int offsetX, int offsetY) {
-        BufferedImage frame = (moving ? walkAnimations.get(facing) : idleAnimations.get(facing)).currentFrame();
+        BufferedImage frame;
+        if (attacking) {
+            frame = attackAnimations.get(facing).currentFrame();
+        } else {
+            frame = (moving ? walkAnimations.get(facing) : idleAnimations.get(facing)).currentFrame();
+        }
         int drawSize = (int) Math.round(spriteDrawSize * scale);
         int half = drawSize / 2;
         int sx = offsetX + (int) Math.round(x * scale) - half;
