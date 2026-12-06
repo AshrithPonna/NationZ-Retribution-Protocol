@@ -284,6 +284,15 @@ class KeyInput implements KeyListener {
     }
 
     /**
+     * True while the block key is held. Blocking is a momentary guard: it stays
+     * active as long as the key is down and is checked each frame by the game loop.
+     * Bound to F (primary) and 4 (alternate).
+     */
+    public boolean isBlocking() {
+        return isDown(KeyEvent.VK_F) || isDown(KeyEvent.VK_4);
+    }
+
+    /**
      * Returns true exactly once per E keypress: reads and clears the latched attack
      * request. Drives the player's attack trigger from the game loop.
      */
@@ -326,8 +335,30 @@ class Player {
      */
     private final Map<Direction, Animation> attackAnimations = new EnumMap<>(Direction.class);
 
+    /**
+     * Guard pose per facing: column 4 of the top sheet, composited over the legs'
+     * standing frame so the body is planted while the arms come up to block. A
+     * single-frame hold, activated while the block key (4) is held.
+     */
+    private final Map<Direction, Animation> blockAnimations = new EnumMap<>(Direction.class);
+
+    /** Column index of the block/guard frame on the top sheet (after the two attack cols). */
+    private static final int BLOCK_TOP_COL = 4;
+
+    /** True while the block key is held and a guard pose is being shown. */
+    private boolean blocking = false;
+
     private float x;
     private float y;
+
+    /**
+     * Reflective block FX: a short-lived silver/white ring (ringMillis) plus a burst
+     * of glint sparks (sparks) spawned at the impact point when a swing is deflected.
+     */
+    private int ringMillis = 0;
+    private static final int RING_DURATION = 240;
+    private final java.util.List<SparkFx> sparks = new java.util.ArrayList<>();
+    private final java.util.Random fxRandom = new java.util.Random();
 
     /** Movement speed in map-image pixels per second. */
     private float speed = 320f;
@@ -416,6 +447,11 @@ class Player {
                     composite(standingLegs, topSheet.getCroppedSprite(3, row)),
             };
             attackAnimations.put(dir, new Animation(attack, 110, false));
+
+            // Block (key 4): the guard column (c4) of the top sheet for this facing,
+            // over the same planted standing legs. Single-frame hold.
+            BufferedImage block = composite(standingLegs, topSheet.getCroppedSprite(BLOCK_TOP_COL, row));
+            blockAnimations.put(dir, new Animation(new BufferedImage[] { block }, 120));
         }
     }
 
@@ -437,6 +473,12 @@ class Player {
     }
 
     public void update(long deltaMillis, KeyInput input, int worldWidth, int worldHeight) {
+        // Reflective block FX ticks regardless of movement/attack state.
+        if (ringMillis > 0) {
+            ringMillis -= (int) deltaMillis;
+        }
+        updateSparks(deltaMillis);
+
         // Trigger a new attack on a fresh E press (when not already attacking).
         if (!attacking && input.consumeAttack()) {
             attacking = true;
@@ -451,6 +493,14 @@ class Player {
             if (atk.isFinished()) {
                 attacking = false;
             }
+            return;
+        }
+
+        // Blocking holds a guard pose and locks movement (a planted stance).
+        blocking = input.isBlocking();
+        if (blocking) {
+            moving = false;
+            blockAnimations.get(facing).update(deltaMillis);
             return;
         }
 
@@ -497,6 +547,8 @@ class Player {
         BufferedImage frame;
         if (attacking) {
             frame = attackAnimations.get(facing).currentFrame();
+        } else if (blocking) {
+            frame = blockAnimations.get(facing).currentFrame();
         } else {
             frame = (moving ? walkAnimations.get(facing) : idleAnimations.get(facing)).currentFrame();
         }
@@ -507,8 +559,88 @@ class Player {
         g.drawImage(frame, sx, sy, drawSize, drawSize, null);
     }
 
+    /**
+     * Draws the reflective block FX (expanding silver/white ring + glint sparks) on
+     * top of the player. Call after sprites so the deflection flash reads as a
+     * highlight over the scene.
+     */
+    public void drawBlockFx(Graphics2D g, double scale, int offsetX, int offsetY) {
+        if (ringMillis > 0) {
+            float t = 1f - (ringMillis / (float) RING_DURATION); // 0 -> 1 as it expands
+            int cx = offsetX + (int) Math.round(x * scale);
+            int cy = offsetY + (int) Math.round((y - 14f) * scale);
+            int base = (int) Math.round(spriteDrawSize * scale);
+            int radius = (int) Math.round(base * (0.18f + 0.34f * t));
+            int alpha = (int) Math.round(220f * (1f - t));
+            // Outer white ring and an inner silver ring for a metallic double-flash.
+            g.setStroke(new java.awt.BasicStroke(Math.max(1f, base * 0.03f)));
+            g.setColor(new java.awt.Color(255, 255, 255, alpha));
+            g.drawOval(cx - radius, cy - radius, radius * 2, radius * 2);
+            int inner = (int) Math.round(radius * 0.62f);
+            g.setColor(new java.awt.Color(198, 205, 214, alpha));
+            g.drawOval(cx - inner, cy - inner, inner * 2, inner * 2);
+        }
+        for (SparkFx s : sparks) {
+            int size = Math.max(1, (int) Math.round(s.size * scale));
+            int px = offsetX + (int) Math.round(s.x * scale) - size / 2;
+            int py = offsetY + (int) Math.round(s.y * scale) - size / 2;
+            int alpha = Math.max(0, Math.min(255, (int) (255f * s.life / s.maxLife)));
+            // Mix pure white and cool silver per-particle for a "reflective" shimmer.
+            java.awt.Color c = s.silver
+                    ? new java.awt.Color(205, 212, 222, alpha)
+                    : new java.awt.Color(255, 255, 255, alpha);
+            g.setColor(c);
+            g.fillRect(px, py, size, size);
+        }
+    }
+
+    /**
+     * Fires the reflective block FX: starts the expanding silver/white ring and
+     * spawns a short burst of glint sparks at (impactX, impactY) in world space.
+     * Called by the game loop when a zombie swing is deflected by the guard.
+     */
+    public void triggerBlockFx(float impactX, float impactY) {
+        ringMillis = RING_DURATION;
+        int count = 10 + fxRandom.nextInt(6);
+        for (int i = 0; i < count; i++) {
+            double ang = fxRandom.nextDouble() * Math.PI * 2f;
+            float spd = 90f + fxRandom.nextFloat() * 150f; // px/s
+            float vx = (float) Math.cos(ang) * spd;
+            float vy = (float) Math.sin(ang) * spd;
+            int life = 160 + fxRandom.nextInt(120); // ms; quick shimmer
+            int size = 2 + fxRandom.nextInt(2);     // source px
+            boolean silver = fxRandom.nextBoolean();
+            sparks.add(new SparkFx(impactX, impactY, vx, vy, life, size, silver));
+        }
+    }
+
+    /** Ticks the glint sparks (move + gravity-free drift, fade, prune). */
+    private void updateSparks(long deltaMillis) {
+        if (sparks.isEmpty()) {
+            return;
+        }
+        float dt = deltaMillis / 1000f;
+        for (int i = sparks.size() - 1; i >= 0; i--) {
+            SparkFx s = sparks.get(i);
+            s.x += s.vx * dt;
+            s.y += s.vy * dt;
+            // Slow them slightly so the burst reads as a quick shimmer, not a spray.
+            s.vx *= 0.9f;
+            s.vy *= 0.9f;
+            s.life -= (int) deltaMillis;
+            if (s.life <= 0) {
+                sparks.remove(i);
+            }
+        }
+    }
+
     public Direction getFacing() {
         return facing;
+    }
+
+    /** True while the player is holding the guard (block) pose. */
+    public boolean isBlocking() {
+        return blocking;
     }
 
     /**
@@ -615,6 +747,20 @@ class Enemy {
 
     /** Backward shuffle speed during a back-off (map px/s); a bit livelier than the chase. */
     private float backoffSpeed = 130f;
+
+    /**
+     * Latched for one frame when a swing begins so the game loop can test for a
+     * block exactly once per attack (consumed via {@link #consumeAttackStart()}).
+     */
+    private boolean attackJustStarted = false;
+
+    /**
+     * Longer, snappier recoil used when a swing is blocked by the player's guard,
+     * selling the deflection with a bigger stumble than a normal back-off.
+     */
+    private void recoilFromBlock() {
+        state = State.RECOIL;
+    }
 
     private State state = State.IDLE;
     private boolean facingLeft = false;
@@ -906,6 +1052,7 @@ class Enemy {
             // player rather than overlapping (and being hidden behind) its sprite.
             if (dist <= ATTACK_RANGE) {
                 state = State.ATTACK;
+                attackJustStarted = true;
                 Animation atk = facingLeft ? attackLeft : attackRight;
                 atk.reset();
                 atk.update(deltaMillis);
@@ -932,6 +1079,29 @@ class Enemy {
     /** True while the zombie is mid-swing, so the renderer can draw it in front. */
     public boolean isAttacking() {
         return state == State.ATTACK;
+    }
+
+    /**
+     * Returns true exactly once per swing, on the frame the zombie begins its
+     * attack. The game loop uses this to test whether the player is blocking and,
+     * if so, deflect the blow.
+     */
+    public boolean consumeAttackStart() {
+        boolean v = attackJustStarted;
+        attackJustStarted = false;
+        return v;
+    }
+
+    /**
+     * Called when the player blocks this zombie's swing: cancels the attack and
+     * makes the zombie stumble backward (a snappier RECOIL) so the block visibly
+     * deflects it. No health/damage is applied.
+     */
+    public void blockedBackoff() {
+        if (state == State.DEATH) {
+            return;
+        }
+        recoilFromBlock();
     }
 
     /** Draws the zombie; same coordinate transform convention as Player.draw. */
@@ -989,6 +1159,33 @@ class Enemy {
  * in map-image pixel space (the same units as sprite centres) so they transform
  * with the scene. {@code size} is in source-art pixels (rendered chunky).
  */
+/**
+ * A single short-lived reflective glint spark for the block FX. Positions and
+ * velocities are in map-image pixel space (like BloodParticle). {@code silver}
+ * picks the cool-metal tint versus pure white.
+ */
+class SparkFx {
+    float x;
+    float y;
+    float vx;
+    float vy;
+    int life;
+    final int maxLife;
+    final int size;
+    final boolean silver;
+
+    SparkFx(float x, float y, float vx, float vy, int lifeMillis, int size, boolean silver) {
+        this.x = x;
+        this.y = y;
+        this.vx = vx;
+        this.vy = vy;
+        this.life = lifeMillis;
+        this.maxLife = lifeMillis;
+        this.size = size;
+        this.silver = silver;
+    }
+}
+
 class BloodParticle {
     float x;
     float y;
@@ -1146,6 +1343,7 @@ class GamePanel extends JPanel implements Runnable {
                     enemy.update(deltaMillis, player, mapImage.getWidth(), mapImage.getHeight());
                 }
                 resolveMelee();
+                resolveBlock();
             }
             repaint();
 
@@ -1191,6 +1389,37 @@ class GamePanel extends JPanel implements Runnable {
             return;
         }
         enemy.takeHit(player.getX(), player.getY());
+    }
+
+    /**
+     * Handles a successful block. On the frame a zombie swing starts, if the player
+     * is holding guard and the zombie is within striking distance, the blow is
+     * deflected: the zombie stumbles backward and a reflective silver/white FX
+     * bursts at the point between them. Always consumes the zombie's attack-start
+     * latch so it fires only once per swing.
+     */
+    private void resolveBlock() {
+        if (enemy == null || player == null) {
+            return;
+        }
+        // Consume the latch every frame; only act if this was a real swing start.
+        if (!enemy.consumeAttackStart()) {
+            return;
+        }
+        if (!player.isBlocking()) {
+            return;
+        }
+        float dx = enemy.getX() - player.getX();
+        float dy = enemy.getY() - player.getY();
+        float dist = (float) Math.sqrt(dx * dx + dy * dy);
+        if (dist > MELEE_RANGE) {
+            return; // too far; the swing just whiffs
+        }
+        // Deflect: impact roughly midway, biased toward the player's guard.
+        float impactX = player.getX() + dx * 0.6f;
+        float impactY = player.getY() + dy * 0.6f;
+        player.triggerBlockFx(impactX, impactY);
+        enemy.blockedBackoff();
     }
 
     /** True when the offset (dx, dy) from player to target lies within a ~180° cone. */
@@ -1248,6 +1477,10 @@ class GamePanel extends JPanel implements Runnable {
         // Blood spray sits on top of everything so it reads as foreground gore.
         if (enemy != null) {
             enemy.drawBlood(g2d, scale, offsetX, offsetY);
+        }
+        // Reflective block FX draws on top so the deflection flash reads as a highlight.
+        if (player != null) {
+            player.drawBlockFx(g2d, scale, offsetX, offsetY);
         }
 
         if (showCoords) {
