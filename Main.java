@@ -390,15 +390,16 @@ class Player {
             walkAnimations.put(dir, new Animation(walk, 120));
             idleAnimations.put(dir, new Animation(new BufferedImage[] { walk[0] }, 120));
 
-            // Attack (E): the 2nd and 3rd columns (c1, c2) of the top sheet for this
+            // Attack (E): the 3rd and 4th columns (c2, c3) of the top sheet for this
             // facing, layered over the legs' standing frame (bottom column 1) so the
-            // lower body stays planted during the swing. One-shot, then returns to
-            // idle. Idle/walk art above is left untouched.
+            // lower body stays planted during the swing. Uses the same directional
+            // rows as movement (DOWN=0, UP=5, LEFT=2, RIGHT=6). One-shot, then
+            // returns to idle. Idle/walk art above is left untouched.
             int row = top[0][0];
             BufferedImage standingLegs = legsSheet.getCroppedSprite(1, bottom[0][0]);
             BufferedImage[] attack = new BufferedImage[] {
-                    composite(standingLegs, topSheet.getCroppedSprite(1, row)),
                     composite(standingLegs, topSheet.getCroppedSprite(2, row)),
+                    composite(standingLegs, topSheet.getCroppedSprite(3, row)),
             };
             attackAnimations.put(dir, new Animation(attack, 110, false));
         }
