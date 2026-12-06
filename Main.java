@@ -492,12 +492,10 @@ class Enemy {
     private float speed = 90f; // map pixels / second; zombies shamble
 
     /**
-     * Centre-to-centre distance (in map pixels) at which a zombie stops chasing
-     * and swings. This sits just past the two sprites' combined half-widths
-     * (~176px) so the zombie stands right next to the player with only a minute
-     * visible gap, instead of walking fully into it.
+     * Centre-to-centre distance (map px) where a zombie stops and swings:
+     * ~176px combined half-widths + ~58px gap, so its attack clears the player.
      */
-    private static final float ATTACK_RANGE = 182f;
+    private static final float ATTACK_RANGE = 234f;
 
     private State state = State.IDLE;
     private boolean facingLeft = false;
