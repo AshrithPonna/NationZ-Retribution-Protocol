@@ -385,6 +385,39 @@ class Player {
 
     private final int spriteDrawSize;
 
+    /** Maximum and current human health. A zombie hit takes 10; the player starts full. */
+    public static final int MAX_HEALTH = 100;
+    private int health = MAX_HEALTH;
+
+    /** True once health reaches 0; the player stops acting and plays the death pose. */
+    private boolean dead = false;
+
+    /**
+     * Per-facing death pose: column 0 of the legs sheet (the artist's "col 1", the
+     * otherwise-unused death frame) composited under the facing's standing top so the
+     * corpse reads as the same character, just collapsed. Played on a loop while dead.
+     */
+    private final Map<Direction, Animation> deathAnimations = new EnumMap<>(Direction.class);
+
+    /**
+     * Remaining time (ms) of the on-death body flicker. While > 0 the sprite pulses in
+     * and out for a couple of seconds after dying, then settles fully visible as a corpse.
+     */
+    private int flickerMillis = 0;
+    private static final int DEATH_FLICKER_DURATION = 2000;
+    /** Running clock used to drive the flicker pulse on/off cadence. */
+    private long flickerClock = 0;
+
+    /**
+     * Per-facing hit-flinch: columns 1 and 2 of the top sheet composited over the
+     * facing's standing legs. This is a SEPARATE, one-shot pose used only to react to
+     * taking damage; it does NOT replace the walk or idle animations.
+     */
+    private final Map<Direction, Animation> hurtAnimations = new EnumMap<>(Direction.class);
+
+    /** True while the hit-flinch pose is playing (overrides walk/idle for that span). */
+    private boolean hurting = false;
+
     /**
      * Builds the player from two layered sheets whose grids are NOT the same:
      * the legs/bottom (scientist.png) is composited underneath and the upper-body
@@ -452,6 +485,20 @@ class Player {
             // over the same planted standing legs. Single-frame hold.
             BufferedImage block = composite(standingLegs, topSheet.getCroppedSprite(BLOCK_TOP_COL, row));
             blockAnimations.put(dir, new Animation(new BufferedImage[] { block }, 120));
+
+            // Death pose: column 0 of the legs sheet (the unused death frame, the
+            // artist's "col 1") for this facing's row, under the standing upper body.
+            BufferedImage deathLegs = legsSheet.getCroppedSprite(0, bottom[0][0]);
+            BufferedImage death = composite(deathLegs, topSheet.getCroppedSprite(0, row));
+            deathAnimations.put(dir, new Animation(new BufferedImage[] { death }, 120));
+
+            // Hit-flinch (top col 1 then col 2) over the planted standing legs. Kept as
+            // its own animation so the walk/idle art is never modified.
+            BufferedImage[] hurt = new BufferedImage[] {
+                    composite(standingLegs, topSheet.getCroppedSprite(1, row)),
+                    composite(standingLegs, topSheet.getCroppedSprite(2, row)),
+            };
+            hurtAnimations.put(dir, new Animation(hurt, 90, false));
         }
     }
 
@@ -479,6 +526,16 @@ class Player {
         }
         updateSparks(deltaMillis);
 
+        // Drive the on-death body flicker: advance the clock and count down the
+        // ~2s window. While dead, the player takes no further input.
+        if (dead) {
+            flickerClock += deltaMillis;
+            if (flickerMillis > 0) {
+                flickerMillis -= (int) deltaMillis;
+            }
+            return;
+        }
+
         // Trigger a new attack on a fresh E press (when not already attacking).
         if (!attacking && input.consumeAttack()) {
             attacking = true;
@@ -492,6 +549,19 @@ class Player {
             atk.update(deltaMillis);
             if (atk.isFinished()) {
                 attacking = false;
+            }
+            return;
+        }
+
+        // Hit-flinch: a brief one-shot reaction that overrides walk/idle for a moment.
+        // Movement is NOT changed (we only lock it during the flinch and never alter
+        // the walk/idle animations themselves).
+        if (hurting) {
+            moving = false;
+            Animation hr = hurtAnimations.get(facing);
+            hr.update(deltaMillis);
+            if (hr.isFinished()) {
+                hurting = false;
             }
             return;
         }
@@ -545,8 +615,12 @@ class Player {
      */
     public void draw(Graphics2D g, double scale, int offsetX, int offsetY) {
         BufferedImage frame;
-        if (attacking) {
+        if (dead) {
+            frame = deathAnimations.get(facing).currentFrame();
+        } else if (attacking) {
             frame = attackAnimations.get(facing).currentFrame();
+        } else if (hurting) {
+            frame = hurtAnimations.get(facing).currentFrame();
         } else if (blocking) {
             frame = blockAnimations.get(facing).currentFrame();
         } else {
@@ -556,6 +630,17 @@ class Player {
         int half = drawSize / 2;
         int sx = offsetX + (int) Math.round(x * scale) - half;
         int sy = offsetY + (int) Math.round(y * scale) - half;
+
+        // On-death body flicker: pulse the sprite's alpha for a couple of seconds so
+        // the corpse blinks before settling fully visible. After the window it is
+        // drawn solid.
+        if (dead && flickerMillis > 0) {
+            // ~10 Hz on/off pulse while flickering.
+            boolean visible = (flickerClock / 100L) % 2 == 0;
+            if (!visible) {
+                return;
+            }
+        }
         g.drawImage(frame, sx, sy, drawSize, drawSize, null);
     }
 
@@ -655,6 +740,44 @@ class Player {
 
     public boolean isMoving() {
         return moving;
+    }
+
+    /** Current human health (0..MAX_HEALTH), used by the HUD. */
+    public int getHealth() {
+        return health;
+    }
+
+    public int getMaxHealth() {
+        return MAX_HEALTH;
+    }
+
+    /** True once the human has died; the zombie then stops attacking and idles. */
+    public boolean isDead() {
+        return dead;
+    }
+
+    /**
+     * Applies damage to the human. When health reaches 0 the player dies: movement
+     * and combat are locked, the per-facing death pose is selected, and the body
+     * flicker window is started. Already-dead players ignore further damage.
+     */
+    public void takeDamage(int amount) {
+        if (dead || amount <= 0) {
+            return;
+        }
+        health -= amount;
+        // Latch a screen-flash pulse for the game loop's damage vignette.
+        hitFlashLatch = true;
+        if (health <= 0) {
+            health = 0;
+            dead = true;
+            attacking = false;
+            blocking = false;
+            moving = false;
+            flickerMillis = DEATH_FLICKER_DURATION;
+            flickerClock = 0;
+            deathAnimations.get(facing).reset();
+        }
     }
 
     /** Centre position in map-image pixel space. */
@@ -780,6 +903,23 @@ class Enemy {
     private int flashMillis = 0;
     private static final int FLASH_DURATION = 180;
 
+    /** Maximum and current zombie health. A melee swing takes 2; the zombie starts full. */
+    public static final int MAX_HEALTH = 25;
+    private int health = MAX_HEALTH;
+
+    /** Damage applied to the zombie by a single player melee swing. */
+    private static final int MELEE_DAMAGE = 2;
+
+    /**
+     * Post-death "vanish": once the death animation finishes, the corpse flickers a
+     * couple of times and then disappears (the zombie stops being drawn entirely).
+     */
+    private boolean vanishing = false;
+    private boolean gone = false;
+    private int vanishMillis = 0;
+    private long vanishClock = 0;
+    private static final int VANISH_DURATION = 1200;
+
     /**
      * 2D pixel-art blood particles spawned on a hit. Positions are in map-image
      * pixel space (same as the zombie centre) so they transform with the scene.
@@ -880,11 +1020,27 @@ class Enemy {
         if (state == State.DEATH) {
             return;
         }
+        health -= MELEE_DAMAGE;
+        flashMillis = FLASH_DURATION;
+        spawnBlood(sourceX, sourceY);
+        if (health <= 0) {
+            health = 0;
+            // Killing blow: skip the hit pose and go straight to the death animation.
+            kill();
+            return;
+        }
         state = State.HIT;
         Animation h = facingLeft ? hitLeft : hitRight;
         h.reset();
-        flashMillis = FLASH_DURATION;
-        spawnBlood(sourceX, sourceY);
+    }
+
+    /** Current zombie health (0..MAX_HEALTH), used by the HUD. */
+    public int getHealth() {
+        return health;
+    }
+
+    public int getMaxHealth() {
+        return MAX_HEALTH;
     }
 
     /** Spawns a short-lived pixel-art blood spray biased away from the blow source. */
@@ -981,6 +1137,20 @@ class Enemy {
         if (state == State.DEATH) {
             Animation d = facingLeft ? deathLeft : deathRight;
             d.update(deltaMillis);
+            // Once the collapse finishes, flicker a couple of times and disappear.
+            if (d.isFinished() && !vanishing && !gone) {
+                vanishing = true;
+                vanishMillis = VANISH_DURATION;
+                vanishClock = 0;
+            }
+            if (vanishing && !gone) {
+                vanishClock += deltaMillis;
+                vanishMillis -= (int) deltaMillis;
+                if (vanishMillis <= 0) {
+                    vanishing = false;
+                    gone = true;
+                }
+            }
             return;
         }
         if (state == State.HIT) {
@@ -989,6 +1159,13 @@ class Enemy {
             if (h.isFinished()) {
                 state = State.IDLE;
             }
+            return;
+        }
+        // With the human dead, the zombie loses its quarry: stop chasing/swinging and
+        // just idle in place. (Death/hit one-shots above are allowed to finish first.)
+        if (player != null && player.isDead()) {
+            state = State.IDLE;
+            (facingLeft ? idleLeft : idleRight).update(deltaMillis);
             return;
         }
         if (state == State.ATTACK) {
@@ -1104,8 +1281,21 @@ class Enemy {
         recoilFromBlock();
     }
 
+    /** True when the zombie has fully vanished and should no longer be drawn or affect the scene. */
+    public boolean isGone() {
+        return gone;
+    }
+
     /** Draws the zombie; same coordinate transform convention as Player.draw. */
     public void draw(Graphics2D g, double scale, int offsetX, int offsetY) {
+        // Once vanished, the corpse has disappeared entirely.
+        if (gone) {
+            return;
+        }
+        // Post-death vanish: skip drawing on alternating windows so it flickers out.
+        if (vanishing && (vanishClock / 120L) % 2 == 1) {
+            return;
+        }
         Animation a = currentAnimation();
         BufferedImage frame = a.currentFrame();
         // While flashing red, draw the tinted silhouette instead of the raw sprite.
@@ -1367,6 +1557,9 @@ class GamePanel extends JPanel implements Runnable {
      */
     private static final float MELEE_RANGE = 120f;
 
+    /** Health the human loses from a single unblocked zombie hit. */
+    private static final int ZOMBIE_DAMAGE = 10;
+
     /**
      * Runs the player's melee hit-check for the frame the swing starts. If the
      * enemy is dead it is skipped. Otherwise, any enemy within {@link #MELEE_RANGE}
@@ -1406,7 +1599,7 @@ class GamePanel extends JPanel implements Runnable {
         if (!enemy.consumeAttackStart()) {
             return;
         }
-        if (!player.isBlocking()) {
+        if (player.isDead() || enemy.isDead()) {
             return;
         }
         float dx = enemy.getX() - player.getX();
@@ -1415,11 +1608,16 @@ class GamePanel extends JPanel implements Runnable {
         if (dist > MELEE_RANGE) {
             return; // too far; the swing just whiffs
         }
-        // Deflect: impact roughly midway, biased toward the player's guard.
-        float impactX = player.getX() + dx * 0.6f;
-        float impactY = player.getY() + dy * 0.6f;
-        player.triggerBlockFx(impactX, impactY);
-        enemy.blockedBackoff();
+        if (player.isBlocking()) {
+            // Deflect: impact roughly midway, biased toward the player's guard.
+            float impactX = player.getX() + dx * 0.6f;
+            float impactY = player.getY() + dy * 0.6f;
+            player.triggerBlockFx(impactX, impactY);
+            enemy.blockedBackoff();
+        } else {
+            // Unblocked hit in range: the zombie bites for ZOMBIE_DAMAGE.
+            player.takeDamage(ZOMBIE_DAMAGE);
+        }
     }
 
     /** True when the offset (dx, dy) from player to target lies within a ~180° cone. */
