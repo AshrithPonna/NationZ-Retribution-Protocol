@@ -493,16 +493,16 @@ class Player {
             blockAnimations.put(dir, new Animation(new BufferedImage[] { block }, 120));
 
             // Death pose: column 0 of the legs sheet (the unused death frame, the
-            // artist's "col 1") for this facing's row, under the standing upper body.
+            // artist's "col 1") for this facing's row. The legs' death frame already
+            // depicts the whole collapsed body, so the top sprite is NOT layered over it.
             BufferedImage deathLegs = legsSheet.getCroppedSprite(0, bottom[0][0]);
-            BufferedImage death = composite(deathLegs, topSheet.getCroppedSprite(0, row));
-            deathAnimations.put(dir, new Animation(new BufferedImage[] { death }, 120));
+            deathAnimations.put(dir, new Animation(new BufferedImage[] { deathLegs }, 120));
 
-            // Hit-flinch (top col 1 then col 2) over the planted standing legs. Kept as
+            // Hit stagger (top col 0 then col 1) over the planted standing legs. Kept as
             // its own animation so the walk/idle art is never modified.
             BufferedImage[] hurt = new BufferedImage[] {
+                    composite(standingLegs, topSheet.getCroppedSprite(0, row)),
                     composite(standingLegs, topSheet.getCroppedSprite(1, row)),
-                    composite(standingLegs, topSheet.getCroppedSprite(2, row)),
             };
             hurtAnimations.put(dir, new Animation(hurt, 90, false));
         }
@@ -661,15 +661,17 @@ class Player {
             int cx = offsetX + (int) Math.round(x * scale);
             int cy = offsetY + (int) Math.round((y - 14f) * scale);
             int base = (int) Math.round(spriteDrawSize * scale);
-            int radius = (int) Math.round(base * (0.18f + 0.34f * t));
             int alpha = (int) Math.round(220f * (1f - t));
             // Outer white ring and an inner silver ring for a metallic double-flash.
-            g.setStroke(new java.awt.BasicStroke(Math.max(1f, base * 0.03f)));
-            g.setColor(new java.awt.Color(255, 255, 255, alpha));
-            g.drawOval(cx - radius, cy - radius, radius * 2, radius * 2);
-            int inner = (int) Math.round(radius * 0.62f);
-            g.setColor(new java.awt.Color(198, 205, 214, alpha));
-            g.drawOval(cx - inner, cy - inner, inner * 2, inner * 2);
+            // Both are drawn as chunky pixel-art rings (grid of squares along the circle)
+            // rather than smooth anti-aliased ovals, to match the retro look. The radius is
+            // snapped to whole cell steps so the ring expands in discrete pixel jumps
+            // ("pixel animation") instead of sliding smoothly.
+            int cell = Math.max(3, (int) Math.round(base * 0.07f));
+            int radius = (int) Math.round(base * (0.18f + 0.34f * t) / cell) * cell;
+            pixelRing(g, cx, cy, radius, cell, new java.awt.Color(255, 255, 255, alpha));
+            int inner = (int) Math.round(radius * 0.62f / cell) * cell;
+            pixelRing(g, cx, cy, inner, cell, new java.awt.Color(198, 205, 214, alpha));
         }
         for (SparkFx s : sparks) {
             int size = Math.max(1, (int) Math.round(s.size * scale));
@@ -682,6 +684,26 @@ class Player {
                     : new java.awt.Color(255, 255, 255, alpha);
             g.setColor(c);
             g.fillRect(px, py, size, size);
+        }
+    }
+
+    /**
+     * Draws a chunky pixel-art ring: walks the circumference in steps and stamps a
+     * {@code cell}-sized square at each point (no anti-aliasing), so the ring reads as
+     * retro blocky pixels instead of a smooth circle.
+     */
+    private static void pixelRing(Graphics2D g, int cx, int cy, int radius, int cell,
+            java.awt.Color color) {
+        if (radius <= 0) {
+            return;
+        }
+        g.setColor(color);
+        int steps = Math.max(8, (int) Math.round(2f * Math.PI * radius / Math.max(1, cell)));
+        for (int i = 0; i < steps; i++) {
+            double ang = (i / (double) steps) * Math.PI * 2.0;
+            int px = cx + (int) Math.round(Math.cos(ang) * radius) - cell / 2;
+            int py = cy + (int) Math.round(Math.sin(ang) * radius) - cell / 2;
+            g.fillRect(px, py, cell, cell);
         }
     }
 
@@ -1052,8 +1074,10 @@ class Enemy {
         }
         health -= MELEE_DAMAGE;
         flashMillis = FLASH_DURATION;
-        spawnBlood(sourceX, sourceY);
-        if (health <= 0) {
+        boolean killing = health <= 0;
+        // The killing blow gets a far bigger, gushier splatter.
+        spawnBlood(sourceX, sourceY, killing);
+        if (killing) {
             health = 0;
             // Killing blow: skip the hit pose and go straight to the death animation.
             kill();
@@ -1073,8 +1097,14 @@ class Enemy {
         return MAX_HEALTH;
     }
 
-    /** Spawns a short-lived pixel-art blood spray biased away from the blow source. */
-    private void spawnBlood(float sourceX, float sourceY) {
+    /**
+     * Spawns a violent pixel-art blood spray biased away from the blow source. Tuned to
+     * read as "adamant"/gory: lots of chunky droplets, a wide fan, fast outward velocity,
+     * varied red tones and elongated motion streaks. When {@code killing} is true the
+     * burst is dramatically amplified (extra drops, bigger sizes, a geyser pop) so the
+     * death blow really splatters.
+     */
+    private void spawnBlood(float sourceX, float sourceY, boolean killing) {
         // Spray roughly along the hit direction (away from the attacker), fanned out.
         float dirX = x - sourceX;
         float dirY = y - sourceY;
@@ -1086,22 +1116,30 @@ class Enemy {
             dirX /= len;
             dirY /= len;
         }
-        int drops = 12 + bloodRandom.nextInt(6);
+        // Base ~28 drops, ~90 on the killing blow.
+        int drops = killing ? 60 + bloodRandom.nextInt(30) : 22 + bloodRandom.nextInt(14);
+        // Wider fan + faster spray when it's the killing blow.
+        double fan = killing ? (Math.PI * 1.4) : (Math.PI / 1.2);
+        float spdMin = killing ? 120f : 80f;
+        float spdVar = killing ? 360f : 240f;
         for (int i = 0; i < drops; i++) {
-            // Fan the velocity around the hit direction by up to ~60 degrees.
-            double spread = (bloodRandom.nextDouble() - 0.5) * (Math.PI / 1.5);
+            // Fan the velocity around the hit direction.
+            double spread = (bloodRandom.nextDouble() - 0.5) * fan;
             double cos = Math.cos(spread);
             double sin = Math.sin(spread);
-            float vx = (float) (dirX * cos - dirY * sin);
-            float vy = (float) (dirX * sin + dirY * cos);
-            float spd = 60f + bloodRandom.nextFloat() * 180f; // map px / second
-            vx *= spd;
-            vy *= spd;
-            // Mostly upward-outward pop, then gravity pulls it down.
-            vy -= 30f + bloodRandom.nextFloat() * 40f;
-            int life = 280 + bloodRandom.nextInt(220); // ms
-            int size = 2 + bloodRandom.nextInt(3); // source-art pixels (chunky)
-            blood.add(new BloodParticle(x, y - 6f, vx, vy, life, size));
+            float nvx = (float) (dirX * cos - dirY * sin);
+            float nvy = (float) (dirX * sin + dirY * cos);
+            float spd = spdMin + bloodRandom.nextFloat() * spdVar; // map px / second
+            nvx *= spd;
+            nvy *= spd;
+            // Upward-outward pop (geyser-ish on the kill), then gravity pulls it down.
+            nvy -= (killing ? 80f : 35f) + bloodRandom.nextFloat() * (killing ? 120f : 60f);
+            int life = 320 + bloodRandom.nextInt(killing ? 420 : 260); // ms
+            int size = 2 + bloodRandom.nextInt(killing ? 5 : 3); // source-art pixels (chunky)
+            // ~45% of drops are fast motion streaks for a spray feel.
+            boolean streak = bloodRandom.nextFloat() < 0.45f;
+            int tone = bloodRandom.nextInt(3); // arterial / mid / clotted
+            blood.add(new BloodParticle(x, y - 6f, nvx, nvy, life, size, tone, streak));
         }
     }
 
@@ -1349,13 +1387,42 @@ class Enemy {
             return;
         }
         for (BloodParticle p : blood) {
-            int size = Math.max(1, (int) Math.round(p.size * scale));
+            int size = Math.max(2, (int) Math.round(p.size * scale));
             int px = offsetX + (int) Math.round(p.x * scale) - size / 2;
             int py = offsetY + (int) Math.round(p.y * scale) - size / 2;
-            // Darken slightly as the particle ages for a bit of depth.
-            int fade = Math.max(120, Math.min(255, (int) (255f * p.life / p.maxLife)));
-            g.setColor(new java.awt.Color(170, 12, 18, fade));
-            g.fillRect(px, py, size, size);
+            // Darken + desaturate toward clotted as the particle ages for depth.
+            int fade = Math.max(110, Math.min(255, (int) (255f * p.life / p.maxLife)));
+            // Three arterial tones: bright, mid, dark clotted.
+            java.awt.Color base;
+            if (p.tone == 0) {
+                base = new java.awt.Color(220, 24, 30, fade);
+            } else if (p.tone == 1) {
+                base = new java.awt.Color(170, 12, 18, fade);
+            } else {
+                base = new java.awt.Color(110, 6, 12, fade);
+            }
+            g.setColor(base);
+            if (p.streak) {
+                // Motion streak: stamp a short line of squares back along velocity so
+                // fast droplets read as pixel-art splatter trails.
+                float vlen = (float) Math.sqrt(p.vx * p.vx + p.vy * p.vy);
+                if (vlen > 1e-3f) {
+                    float ux = p.vx / vlen;
+                    float uy = p.vy / vlen;
+                    int lenPx = Math.max(size, (int) Math.round(vlen * scale * 0.035f));
+                    int steps = Math.max(2, lenPx / Math.max(1, size));
+                    for (int s = 0; s <= steps; s++) {
+                        int sxp = px - (int) Math.round(ux * (s * size * 0.9f));
+                        int syp = py - (int) Math.round(uy * (s * size * 0.9f));
+                        int ss = Math.max(1, size - (s * size) / (steps + 1)); // taper
+                        g.fillRect(sxp, syp, ss, ss);
+                    }
+                } else {
+                    g.fillRect(px, py, size, size);
+                }
+            } else {
+                g.fillRect(px, py, size, size);
+            }
         }
     }
 
@@ -1414,8 +1481,13 @@ class BloodParticle {
     int life;
     final int maxLife;
     final int size;
+    /** Red shade variant: 0 = bright arterial, 1 = mid, 2 = dark clotted. */
+    final int tone;
+    /** When true the droplet is drawn as an elongated motion streak, not a dot. */
+    final boolean streak;
 
-    BloodParticle(float x, float y, float vx, float vy, int lifeMillis, int size) {
+    BloodParticle(float x, float y, float vx, float vy, int lifeMillis, int size,
+            int tone, boolean streak) {
         this.x = x;
         this.y = y;
         this.vx = vx;
@@ -1423,6 +1495,8 @@ class BloodParticle {
         this.life = lifeMillis;
         this.maxLife = lifeMillis;
         this.size = size;
+        this.tone = tone;
+        this.streak = streak;
     }
 }
 
@@ -1471,6 +1545,17 @@ class GamePanel extends JPanel implements Runnable {
     private static final int DEATH_FADE_IN_MS = 700;
     /** Delay after the death flicker ends before the heart pops (ms). */
     private static final int HEART_START_DELAY = 300;
+
+    /**
+     * Health-bar UI (top-right): {@code barUnder} is the empty track, {@code barFill}
+     * the red health fill (clipped to the player's health ratio), and {@code barOver}
+     * the frame drawn on top. {@code HEALTH_BAR_PAD} keeps the widget off the exact
+     * corner so it reads as spaced/padded HUD furniture.
+     */
+    private BufferedImage barUnder;
+    private BufferedImage barFill;
+    private BufferedImage barOver;
+    private static final int HEALTH_BAR_PAD = 24;
 
     public GamePanel(String mapPath, Player player) {
         this(mapPath, new Dimension(1100, 850), player, null);
@@ -1535,6 +1620,21 @@ class GamePanel extends JPanel implements Runnable {
         });
 
         loadHeartFrames();
+        loadHealthBar();
+    }
+
+    /**
+     * Loads the plain health-bar assets (empty track, red fill, frame) from the sprites
+     * directory. Best-effort: if any file is missing the bar simply isn't drawn.
+     */
+    private void loadHealthBar() {
+        try {
+            barUnder = ImageIO.read(new File(Main.SPRITE_DIR + "/bar_plain_under.png"));
+            barFill = ImageIO.read(new File(Main.SPRITE_DIR + "/fill_plain_health.png"));
+            barOver = ImageIO.read(new File(Main.SPRITE_DIR + "/bar_plain_over.png"));
+        } catch (IOException e) {
+            System.err.println("Health bar assets not loaded: " + e.getMessage());
+        }
     }
 
     /**
@@ -1785,10 +1885,62 @@ class GamePanel extends JPanel implements Runnable {
             paintDeathScreen(g2d, panelW, panelH);
         }
 
+        // Health bar HUD (top-right, padded). Drawn above the red overlays so it stays
+        // legible, but the vignette still tints the scene around it.
+        if (player != null) {
+            paintHealthBar(g2d, panelW);
+        }
+
         if (showCoords) {
             paintCoordOverlay(g2d, panelW, panelH);
         }
         g2d.dispose();
+    }
+
+    /**
+     * Draws the player's health bar in the top-right corner, padded away from the exact
+     * edge by {@link #HEALTH_BAR_PAD}. Three plain-asset layers are composited: the empty
+     * track (under), the red fill clipped to the current health ratio, and the frame
+     * (over). The red fill's width is proportional to {@code player.getHealthRatio()} so
+     * it shrinks from full to empty as the survivor takes damage.
+     */
+    private void paintHealthBar(Graphics2D g2d, int panelW) {
+        if (barUnder == null || barFill == null || barOver == null) {
+            return;
+        }
+        // The fill (240x24) is inset 8px inside the 256x40 frame on every side.
+        final int inset = (barUnder.getWidth() - barFill.getWidth()) / 2;
+        final int insetY = (barUnder.getHeight() - barFill.getHeight()) / 2;
+
+        int barX = panelW - HEALTH_BAR_PAD - barUnder.getWidth();
+        int barY = HEALTH_BAR_PAD;
+        if (barX < HEALTH_BAR_PAD) {
+            barX = HEALTH_BAR_PAD; // panel too narrow: pin to the left padding instead
+        }
+
+        Object prevInterp = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+
+        // Empty track.
+        g2d.drawImage(barUnder, barX, barY, null);
+
+        // Red fill, clipped on the right to the health ratio (0..1).
+        float ratio = Math.max(0f, Math.min(1f, player.getHealthRatio()));
+        int fillW = Math.round(barFill.getWidth() * ratio);
+        if (fillW > 0) {
+            java.awt.Shape oldClip = g2d.getClip();
+            g2d.clip(new java.awt.Rectangle(barX + inset, barY + insetY, fillW, barFill.getHeight()));
+            g2d.drawImage(barFill, barX + inset, barY + insetY, null);
+            g2d.setClip(oldClip);
+        }
+
+        // Frame on top.
+        g2d.drawImage(barOver, barX, barY, null);
+
+        if (prevInterp != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prevInterp);
+        }
     }
 
     /**
@@ -1801,32 +1953,58 @@ class GamePanel extends JPanel implements Runnable {
         float missing = 1f - player.getHealthRatio();           // 0 (full) -> 1 (near dead)
         float flash = hitFlashMillis > 0 ? hitFlashMillis / (float) HIT_FLASH_DURATION : 0f;
 
-        // A persistent low-health red tone over the whole frame (capped so it stays readable).
-        int tintAlpha = (int) (55f * missing);
-        if (tintAlpha > 0) {
-            g2d.setColor(new java.awt.Color(150, 0, 0, tintAlpha));
-            g2d.fillRect(0, 0, panelW, panelH);
-        }
-
-        // Edge vignette: clear centre -> red rim. Rim alpha rises with missing health and
-        // the on-hit flash.
+        // Pixelated vignette: instead of a smooth radial gradient we fill a coarse grid of
+        // chunky squares whose red alpha ramps from clear at the centre to strong at the
+        // edges. Strength rises with missing health and spikes on a hit (flash), giving a
+        // retro blocky "hurt" border rather than a soft glow.
+        final int CELL = 16;
         float cx = panelW / 2f;
         float cy = panelH / 2f;
-        float radius = (float) (Math.hypot(panelW, panelH) / 2.0);
-        int edgeAlpha = (int) Math.min(220f, 70f * missing + 170f * flash + 25f);
-        java.awt.Color clear = new java.awt.Color(190, 0, 0, 0);
-        java.awt.Color rim = new java.awt.Color(190, 0, 0, edgeAlpha);
-        java.awt.MultipleGradientPaint paint = new java.awt.RadialGradientPaint(
-                cx, cy, radius, new float[] { 0.45f, 1f }, new java.awt.Color[] { clear, rim });
-        g2d.setPaint(paint);
-        g2d.fillRect(0, 0, panelW, panelH);
+        float maxDist = (float) Math.hypot(cx, cy);
+        int baseStrength = (int) Math.min(235f, 70f * missing + 175f * flash + 22f);
+        for (int gy = 0; gy < panelH; gy += CELL) {
+            for (int gx = 0; gx < panelW; gx += CELL) {
+                float dx = (gx + CELL / 2f) - cx;
+                float dy = (gy + CELL / 2f) - cy;
+                float d = (float) Math.hypot(dx, dy) / maxDist; // 0 centre -> ~1 corner
+                // Quantise so the ramp is banded/blocky, and only show the outer region.
+                if (d < 0.45f) {
+                    continue;
+                }
+                float band = Math.min(1f, (d - 0.45f) / 0.55f);
+                band = (int) (band * 5f) / 5f; // 5 coarse steps
+                int a = (int) (baseStrength * band);
+                if (a <= 0) {
+                    continue;
+                }
+                g2d.setColor(new java.awt.Color(190, 0, 0, a));
+                int w = Math.min(CELL, panelW - gx);
+                int h = Math.min(CELL, panelH - gy);
+                g2d.fillRect(gx, gy, w, h);
+            }
+        }
 
-        // Crisp red outline while the hit flash is active, to sell the impact edge.
+        // Pixel rim while the hit flash is active: a single-cell-thick border of squares
+        // along the screen edge, painted in ONE pass over the grid so corner cells are
+        // never double-blended (the old two-loop version overlapped at the corners,
+        // making the border look too wide and lumpy). Alpha is quantised so the fade
+        // steps down in chunky pixel-art bands.
         if (flash > 0f) {
-            g2d.setColor(new java.awt.Color(255, 40, 40, (int) (200f * flash)));
-            int thickness = 6 + (int) Math.round(10f * flash);
-            for (int i = 0; i < thickness; i++) {
-                g2d.drawRect(i, i, panelW - 1 - i * 2, panelH - 1 - i * 2);
+            int a = (int) (200f * flash);
+            a = (a / 25) * 25;
+            if (a > 0) {
+                g2d.setColor(new java.awt.Color(255, 60, 60, a));
+                for (int gy = 0; gy < panelH; gy += CELL) {
+                    for (int gx = 0; gx < panelW; gx += CELL) {
+                        boolean edge = gx < CELL || gx + CELL >= panelW
+                                || gy < CELL || gy + CELL >= panelH;
+                        if (edge) {
+                            int w = Math.min(CELL, panelW - gx);
+                            int h = Math.min(CELL, panelH - gy);
+                            g2d.fillRect(gx, gy, w, h);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1876,14 +2054,26 @@ class GamePanel extends JPanel implements Runnable {
                 new float[] { 0f, 1f }, new java.awt.Color[] { glow, glowClear }));
         g2d.fill(new java.awt.geom.Ellipse2D.Float(cx - glowR, cy - glowR, glowR * 2, glowR * 2));
 
-        // Expanding shockwave ring for the first ~700ms.
+        // Expanding pixel-art shockwave ring for the first ~700ms: instead of a smooth
+        // anti-aliased oval we stamp chunky squares around the circumference so the
+        // effect matches the retro pixel style. The step grows as the ring expands.
         if (heartElapsed < 700) {
             float ringP = heartElapsed / 700f;
-            float ringR = size * (0.6f + 1.2f * ringP);
             int ringA = (int) (180f * (1f - ringP));
+            int cell = Math.max(4, (int) (size * 0.05f));
+            // Snap the expanding radius to whole cell steps so the shockwave jumps in
+            // discrete pixel increments (pixel animation) rather than sliding smoothly.
+            int ringR = (int) Math.round(size * (0.6f + 1.2f * ringP) / cell) * cell;
             g2d.setColor(new java.awt.Color(255, 210, 210, ringA));
-            g2d.setStroke(new java.awt.BasicStroke(Math.max(2f, size * 0.04f * (1f - ringP) + 1f)));
-            g2d.drawOval((int) (cx - ringR), (int) (cy - ringR), (int) (ringR * 2), (int) (ringR * 2));
+            int steps = Math.max(12, (int) Math.round(2f * Math.PI * ringR / Math.max(1, cell)));
+            int icx = (int) cx;
+            int icy = (int) cy;
+            for (int i = 0; i < steps; i++) {
+                double ang = (i / (double) steps) * Math.PI * 2.0;
+                int px = icx + (int) Math.round(Math.cos(ang) * ringR) - cell / 2;
+                int py = icy + (int) Math.round(Math.sin(ang) * ringR) - cell / 2;
+                g2d.fillRect(px, py, cell, cell);
+            }
         }
 
         // The heart itself, crisp pixel art (nearest-neighbour) centred.

@@ -1,3 +1,5 @@
+package tools;
+
 import javax.imageio.ImageIO;
 import java.awt.AlphaComposite;
 import java.awt.Color;
