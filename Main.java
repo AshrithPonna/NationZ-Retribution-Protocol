@@ -284,6 +284,15 @@ class KeyInput implements KeyListener {
     }
 
     /**
+     * True while the block key is held. Blocking is a momentary guard: it stays
+     * active as long as the key is down and is checked each frame by the game loop.
+     * Bound to F (primary) and 4 (alternate).
+     */
+    public boolean isBlocking() {
+        return isDown(KeyEvent.VK_F) || isDown(KeyEvent.VK_4);
+    }
+
+    /**
      * Returns true exactly once per E keypress: reads and clears the latched attack
      * request. Drives the player's attack trigger from the game loop.
      */
@@ -326,11 +335,40 @@ class Player {
      */
     private final Map<Direction, Animation> attackAnimations = new EnumMap<>(Direction.class);
 
+    /**
+     * Guard pose per facing: column 4 of the top sheet, composited over the legs'
+     * standing frame so the body is planted while the arms come up to block. A
+     * single-frame hold, activated while the block key (4) is held.
+     */
+    private final Map<Direction, Animation> blockAnimations = new EnumMap<>(Direction.class);
+
+    /** Column index of the block/guard frame on the top sheet (after the two attack cols). */
+    private static final int BLOCK_TOP_COL = 4;
+
+    /** True while the block key is held and a guard pose is being shown. */
+    private boolean blocking = false;
+
     private float x;
     private float y;
 
+    /**
+     * Reflective block FX: a short-lived silver/white ring (ringMillis) plus a burst
+     * of glint sparks (sparks) spawned at the impact point when a swing is deflected.
+     */
+    private int ringMillis = 0;
+    private static final int RING_DURATION = 240;
+    private final java.util.List<SparkFx> sparks = new java.util.ArrayList<>();
+    private final java.util.Random fxRandom = new java.util.Random();
+
     /** Movement speed in map-image pixels per second. */
     private float speed = 320f;
+
+    /**
+     * Body half-width (map px) used by the collision resolver to stop the player
+     * from walking through the zombie. Tuned a bit smaller than the sprite so the
+     * silhouettes can slightly overlap at the edges while still feeling solid.
+     */
+    private static final float BODY_RADIUS = 36f;
 
     private Direction facing = Direction.DOWN;
     private boolean moving = false;
@@ -338,7 +376,53 @@ class Player {
     /** True while the attack animation is playing; movement is locked during it. */
     private boolean attacking = false;
 
+    /**
+     * Latched for one frame when a new swing begins, so the game loop can run the
+     * melee hit-check exactly once per attack press (consumed via {@link
+     * #consumeAttackStart()}).
+     */
+    private boolean attackJustStarted = false;
+
     private final int spriteDrawSize;
+
+    /** Maximum and current human health. A zombie hit takes 10; the player starts full. */
+    public static final int MAX_HEALTH = 100;
+    private int health = MAX_HEALTH;
+
+    /** True once health reaches 0; the player stops acting and plays the death pose. */
+    private boolean dead = false;
+
+    /**
+     * Per-facing death pose: column 0 of the legs sheet (the artist's "col 1", the
+     * otherwise-unused death frame) composited under the facing's standing top so the
+     * corpse reads as the same character, just collapsed. Played on a loop while dead.
+     */
+    private final Map<Direction, Animation> deathAnimations = new EnumMap<>(Direction.class);
+
+    /**
+     * Remaining time (ms) of the on-death body flicker. While > 0 the sprite pulses in
+     * and out for a couple of seconds after dying, then settles fully visible as a corpse.
+     */
+    private int flickerMillis = 0;
+    private static final int DEATH_FLICKER_DURATION = 2000;
+    /** Running clock used to drive the flicker pulse on/off cadence. */
+    private long flickerClock = 0;
+
+    /**
+     * Per-facing hit-flinch: columns 1 and 2 of the top sheet composited over the
+     * facing's standing legs. This is a SEPARATE, one-shot pose used only to react to
+     * taking damage; it does NOT replace the walk or idle animations.
+     */
+    private final Map<Direction, Animation> hurtAnimations = new EnumMap<>(Direction.class);
+
+    /** True while the hit-flinch pose is playing (overrides walk/idle for that span). */
+    private boolean hurting = false;
+
+    /**
+     * Latched for one frame when the player takes damage, so the game loop can fire a
+     * red screen-edge flash exactly once per hit (consumed via {@link #consumeHitFlash()}).
+     */
+    private boolean hitFlashLatch = false;
 
     /**
      * Builds the player from two layered sheets whose grids are NOT the same:
@@ -402,6 +486,25 @@ class Player {
                     composite(standingLegs, topSheet.getCroppedSprite(3, row)),
             };
             attackAnimations.put(dir, new Animation(attack, 110, false));
+
+            // Block (key 4): the guard column (c4) of the top sheet for this facing,
+            // over the same planted standing legs. Single-frame hold.
+            BufferedImage block = composite(standingLegs, topSheet.getCroppedSprite(BLOCK_TOP_COL, row));
+            blockAnimations.put(dir, new Animation(new BufferedImage[] { block }, 120));
+
+            // Death pose: column 0 of the legs sheet (the unused death frame, the
+            // artist's "col 1") for this facing's row. The legs' death frame already
+            // depicts the whole collapsed body, so the top sprite is NOT layered over it.
+            BufferedImage deathLegs = legsSheet.getCroppedSprite(0, bottom[0][0]);
+            deathAnimations.put(dir, new Animation(new BufferedImage[] { deathLegs }, 120));
+
+            // Hit stagger (top col 0 then col 1) over the planted standing legs. Kept as
+            // its own animation so the walk/idle art is never modified.
+            BufferedImage[] hurt = new BufferedImage[] {
+                    composite(standingLegs, topSheet.getCroppedSprite(0, row)),
+                    composite(standingLegs, topSheet.getCroppedSprite(1, row)),
+            };
+            hurtAnimations.put(dir, new Animation(hurt, 90, false));
         }
     }
 
@@ -423,9 +526,26 @@ class Player {
     }
 
     public void update(long deltaMillis, KeyInput input, int worldWidth, int worldHeight) {
+        // Reflective block FX ticks regardless of movement/attack state.
+        if (ringMillis > 0) {
+            ringMillis -= (int) deltaMillis;
+        }
+        updateSparks(deltaMillis);
+
+        // Drive the on-death body flicker: advance the clock and count down the
+        // ~2s window. While dead, the player takes no further input.
+        if (dead) {
+            flickerClock += deltaMillis;
+            if (flickerMillis > 0) {
+                flickerMillis -= (int) deltaMillis;
+            }
+            return;
+        }
+
         // Trigger a new attack on a fresh E press (when not already attacking).
         if (!attacking && input.consumeAttack()) {
             attacking = true;
+            attackJustStarted = true;
             attackAnimations.get(facing).reset();
         }
 
@@ -436,6 +556,27 @@ class Player {
             if (atk.isFinished()) {
                 attacking = false;
             }
+            return;
+        }
+
+        // Hit-flinch: a brief one-shot reaction that overrides walk/idle for a moment.
+        // Movement is NOT changed (we only lock it during the flinch and never alter
+        // the walk/idle animations themselves).
+        if (hurting) {
+            moving = false;
+            Animation hr = hurtAnimations.get(facing);
+            hr.update(deltaMillis);
+            if (hr.isFinished()) {
+                hurting = false;
+            }
+            return;
+        }
+
+        // Blocking holds a guard pose and locks movement (a planted stance).
+        blocking = input.isBlocking();
+        if (blocking) {
+            moving = false;
+            blockAnimations.get(facing).update(deltaMillis);
             return;
         }
 
@@ -480,8 +621,14 @@ class Player {
      */
     public void draw(Graphics2D g, double scale, int offsetX, int offsetY) {
         BufferedImage frame;
-        if (attacking) {
+        if (dead) {
+            frame = deathAnimations.get(facing).currentFrame();
+        } else if (attacking) {
             frame = attackAnimations.get(facing).currentFrame();
+        } else if (hurting) {
+            frame = hurtAnimations.get(facing).currentFrame();
+        } else if (blocking) {
+            frame = blockAnimations.get(facing).currentFrame();
         } else {
             frame = (moving ? walkAnimations.get(facing) : idleAnimations.get(facing)).currentFrame();
         }
@@ -489,15 +636,200 @@ class Player {
         int half = drawSize / 2;
         int sx = offsetX + (int) Math.round(x * scale) - half;
         int sy = offsetY + (int) Math.round(y * scale) - half;
+
+        // On-death body flicker: pulse the sprite's alpha for a couple of seconds so
+        // the corpse blinks before settling fully visible. After the window it is
+        // drawn solid.
+        if (dead && flickerMillis > 0) {
+            // ~10 Hz on/off pulse while flickering.
+            boolean visible = (flickerClock / 100L) % 2 == 0;
+            if (!visible) {
+                return;
+            }
+        }
         g.drawImage(frame, sx, sy, drawSize, drawSize, null);
+    }
+
+    /**
+     * Draws the reflective block FX (expanding silver/white ring + glint sparks) on
+     * top of the player. Call after sprites so the deflection flash reads as a
+     * highlight over the scene.
+     */
+    public void drawBlockFx(Graphics2D g, double scale, int offsetX, int offsetY) {
+        if (ringMillis > 0) {
+            float t = 1f - (ringMillis / (float) RING_DURATION); // 0 -> 1 as it expands
+            int cx = offsetX + (int) Math.round(x * scale);
+            int cy = offsetY + (int) Math.round((y - 14f) * scale);
+            int base = (int) Math.round(spriteDrawSize * scale);
+            int alpha = (int) Math.round(220f * (1f - t));
+            // Outer white ring and an inner silver ring for a metallic double-flash.
+            // Both are drawn as chunky pixel-art rings (grid of squares along the circle)
+            // rather than smooth anti-aliased ovals, to match the retro look. The radius is
+            // snapped to whole cell steps so the ring expands in discrete pixel jumps
+            // ("pixel animation") instead of sliding smoothly.
+            int cell = Math.max(3, (int) Math.round(base * 0.07f));
+            int radius = (int) Math.round(base * (0.18f + 0.34f * t) / cell) * cell;
+            pixelRing(g, cx, cy, radius, cell, new java.awt.Color(255, 255, 255, alpha));
+            int inner = (int) Math.round(radius * 0.62f / cell) * cell;
+            pixelRing(g, cx, cy, inner, cell, new java.awt.Color(198, 205, 214, alpha));
+        }
+        for (SparkFx s : sparks) {
+            int size = Math.max(1, (int) Math.round(s.size * scale));
+            int px = offsetX + (int) Math.round(s.x * scale) - size / 2;
+            int py = offsetY + (int) Math.round(s.y * scale) - size / 2;
+            int alpha = Math.max(0, Math.min(255, (int) (255f * s.life / s.maxLife)));
+            // Mix pure white and cool silver per-particle for a "reflective" shimmer.
+            java.awt.Color c = s.silver
+                    ? new java.awt.Color(205, 212, 222, alpha)
+                    : new java.awt.Color(255, 255, 255, alpha);
+            g.setColor(c);
+            g.fillRect(px, py, size, size);
+        }
+    }
+
+    /**
+     * Draws a chunky pixel-art ring: walks the circumference in steps and stamps a
+     * {@code cell}-sized square at each point (no anti-aliasing), so the ring reads as
+     * retro blocky pixels instead of a smooth circle.
+     */
+    private static void pixelRing(Graphics2D g, int cx, int cy, int radius, int cell,
+            java.awt.Color color) {
+        if (radius <= 0) {
+            return;
+        }
+        g.setColor(color);
+        int steps = Math.max(8, (int) Math.round(2f * Math.PI * radius / Math.max(1, cell)));
+        for (int i = 0; i < steps; i++) {
+            double ang = (i / (double) steps) * Math.PI * 2.0;
+            int px = cx + (int) Math.round(Math.cos(ang) * radius) - cell / 2;
+            int py = cy + (int) Math.round(Math.sin(ang) * radius) - cell / 2;
+            g.fillRect(px, py, cell, cell);
+        }
+    }
+
+    /**
+     * Fires the reflective block FX: starts the expanding silver/white ring and
+     * spawns a short burst of glint sparks at (impactX, impactY) in world space.
+     * Called by the game loop when a zombie swing is deflected by the guard.
+     */
+    public void triggerBlockFx(float impactX, float impactY) {
+        ringMillis = RING_DURATION;
+        int count = 10 + fxRandom.nextInt(6);
+        for (int i = 0; i < count; i++) {
+            double ang = fxRandom.nextDouble() * Math.PI * 2f;
+            float spd = 90f + fxRandom.nextFloat() * 150f; // px/s
+            float vx = (float) Math.cos(ang) * spd;
+            float vy = (float) Math.sin(ang) * spd;
+            int life = 160 + fxRandom.nextInt(120); // ms; quick shimmer
+            int size = 2 + fxRandom.nextInt(2);     // source px
+            boolean silver = fxRandom.nextBoolean();
+            sparks.add(new SparkFx(impactX, impactY, vx, vy, life, size, silver));
+        }
+    }
+
+    /** Ticks the glint sparks (move + gravity-free drift, fade, prune). */
+    private void updateSparks(long deltaMillis) {
+        if (sparks.isEmpty()) {
+            return;
+        }
+        float dt = deltaMillis / 1000f;
+        for (int i = sparks.size() - 1; i >= 0; i--) {
+            SparkFx s = sparks.get(i);
+            s.x += s.vx * dt;
+            s.y += s.vy * dt;
+            // Slow them slightly so the burst reads as a quick shimmer, not a spray.
+            s.vx *= 0.9f;
+            s.vy *= 0.9f;
+            s.life -= (int) deltaMillis;
+            if (s.life <= 0) {
+                sparks.remove(i);
+            }
+        }
     }
 
     public Direction getFacing() {
         return facing;
     }
 
+    /** True while the player is holding the guard (block) pose. */
+    public boolean isBlocking() {
+        return blocking;
+    }
+
+    /**
+     * Returns true exactly once per swing: the frame the attack begins. The game
+     * loop uses this to fire the melee hit-check.
+     */
+    public boolean consumeAttackStart() {
+        boolean v = attackJustStarted;
+        attackJustStarted = false;
+        return v;
+    }
+
     public boolean isMoving() {
         return moving;
+    }
+
+    /** Current human health (0..MAX_HEALTH), used by the HUD. */
+    public int getHealth() {
+        return health;
+    }
+
+    public int getMaxHealth() {
+        return MAX_HEALTH;
+    }
+
+    /** True once the human has died; the zombie then stops attacking and idles. */
+    public boolean isDead() {
+        return dead;
+    }
+
+    /**
+     * Applies damage to the human. When health reaches 0 the player dies: movement
+     * and combat are locked, the per-facing death pose is selected, and the body
+     * flicker window is started. Already-dead players ignore further damage.
+     */
+    public void takeDamage(int amount) {
+        if (dead || amount <= 0) {
+            return;
+        }
+        health -= amount;
+        // Latch a screen-flash pulse for the game loop's damage vignette.
+        hitFlashLatch = true;
+        if (health <= 0) {
+            health = 0;
+            dead = true;
+            attacking = false;
+            blocking = false;
+            hurting = false;
+            moving = false;
+            flickerMillis = DEATH_FLICKER_DURATION;
+            flickerClock = 0;
+            deathAnimations.get(facing).reset();
+        } else {
+            // Survived the hit: play the flinch pose (only when not mid-swing).
+            if (!attacking) {
+                hurting = true;
+                hurtAnimations.get(facing).reset();
+            }
+        }
+    }
+
+    /** Remaining time (ms) of the on-death body flicker (>0 while the corpse blinks). */
+    public int getDeathFlickerMillis() {
+        return flickerMillis;
+    }
+
+    /** True (once) if a hit just landed this frame; consumed by the game loop. */
+    public boolean consumeHitFlash() {
+        boolean v = hitFlashLatch;
+        hitFlashLatch = false;
+        return v;
+    }
+
+    /** Health as a 0..1 ratio, used to scale the red damage vignette. */
+    public float getHealthRatio() {
+        return health / (float) MAX_HEALTH;
     }
 
     /** Centre position in map-image pixel space. */
@@ -507,6 +839,24 @@ class Player {
 
     public float getY() {
         return y;
+    }
+
+    /** Approximate body half-width (map px) used to keep the player from overlapping. */
+    public float getBodyRadius() {
+        return BODY_RADIUS;
+    }
+
+    /**
+     * Offsets the player's centre by (dx, dy) and re-clamps it inside the world.
+     * Used by the collision resolver to push the player out of the zombie (and any
+     * future solid), so the two never occupy the same space.
+     */
+    public void pushApart(float dx, float dy, int worldWidth, int worldHeight) {
+        x += dx;
+        y += dy;
+        int half = spriteDrawSize / 2;
+        x = Math.max(half, Math.min(worldWidth - half, x));
+        y = Math.max(half, Math.min(worldHeight - half, y));
     }
 }
 
@@ -536,7 +886,7 @@ class Enemy {
     private static final int ATTACK_FIRST = 16, ATTACK_LAST = 29;
     private static final int WALK_FIRST = 30,  WALK_LAST = 39;
 
-    private enum State { IDLE, WALK, ATTACK, HIT, DEATH }
+    private enum State { IDLE, WALK, ATTACK, HIT, DEATH, RECOIL }
 
     private final Animation idleRight;
     private final Animation walkRight;
@@ -559,9 +909,75 @@ class Enemy {
      */
     private static final float ATTACK_RANGE = 80f;
 
+    /**
+     * Personal-space tuning for the back-off behaviour. If the player crowds the
+     * zombie closer than {@code BACKOFF_TRIGGER}, the zombie stops attacking and
+     * shuffles backward (facing the player, playing the walk cycle) until the gap
+     * reopens to {@code BACKOFF_RELEASE}, then it re-engages. Both values are kept
+     * under ATTACK_RANGE (80) so the zombie still strikes at the normal gap and only
+     * gives ground when the player is essentially on top of it.
+     */
+    private static final float BACKOFF_TRIGGER = 52f;
+    private static final float BACKOFF_RELEASE = 66f;
+
+    /** Backward shuffle speed during a back-off (map px/s); a bit livelier than the chase. */
+    private float backoffSpeed = 130f;
+
+    /**
+     * Latched for one frame when a swing begins so the game loop can test for a
+     * block exactly once per attack (consumed via {@link #consumeAttackStart()}).
+     */
+    private boolean attackJustStarted = false;
+
+    /**
+     * Longer, snappier recoil used when a swing is blocked by the player's guard,
+     * selling the deflection with a bigger stumble than a normal back-off.
+     */
+    private void recoilFromBlock() {
+        state = State.RECOIL;
+    }
+
     private State state = State.IDLE;
     private boolean facingLeft = false;
     private final int spriteDrawSize;
+
+    /**
+     * Body half-width (map px) for the collision resolver. The player's radius is
+     * the same, so two bodies stop about 72px apart. This is intentionally kept
+     * just under ATTACK_RANGE (80px) so the zombie can still close in and swing.
+     */
+    private static final float BODY_RADIUS = 36f;
+
+    /**
+     * Remaining time (ms) of the red hit-flash. While > 0 the zombie sprite is
+     * tinted red. Set by {@link #takeHit(float, float)}.
+     */
+    private int flashMillis = 0;
+    private static final int FLASH_DURATION = 180;
+
+    /** Maximum and current zombie health. A melee swing takes 2; the zombie starts full. */
+    public static final int MAX_HEALTH = 25;
+    private int health = MAX_HEALTH;
+
+    /** Damage applied to the zombie by a single player melee swing. */
+    private static final int MELEE_DAMAGE = 2;
+
+    /**
+     * Post-death "vanish": once the death animation finishes, the corpse flickers a
+     * couple of times and then disappears (the zombie stops being drawn entirely).
+     */
+    private boolean vanishing = false;
+    private boolean gone = false;
+    private int vanishMillis = 0;
+    private long vanishClock = 0;
+    private static final int VANISH_DURATION = 1200;
+
+    /**
+     * 2D pixel-art blood particles spawned on a hit. Positions are in map-image
+     * pixel space (same as the zombie centre) so they transform with the scene.
+     */
+    private final java.util.List<BloodParticle> blood = new java.util.ArrayList<>();
+    private final java.util.Random bloodRandom = new java.util.Random();
 
     /**
      * The player centre this zombie chases, and the world bounds. Passed in via
@@ -600,6 +1016,39 @@ class Enemy {
         return state == State.DEATH;
     }
 
+    /** Centre position in map-image pixel space (same convention as Player). */
+    public float getX() {
+        return x;
+    }
+
+    public float getY() {
+        return y;
+    }
+
+    /** Approximate body half-width (map px) used to keep the zombie from overlapping. */
+    public float getBodyRadius() {
+        return BODY_RADIUS;
+    }
+
+    /** Centre-to-centre distance (map px) from this zombie to the given player. */
+    private float distanceTo(Player other) {
+        float ddx = other.getX() - x;
+        float ddy = other.getY() - y;
+        return (float) Math.sqrt(ddx * ddx + ddy * ddy);
+    }
+
+    /**
+     * Offsets the zombie's centre by (dx, dy) and re-clamps it inside the world.
+     * Used by the collision resolver to push the zombie out of the player.
+     */
+    public void pushApart(float dx, float dy, int worldWidth, int worldHeight) {
+        x += dx;
+        y += dy;
+        int half = spriteDrawSize / 2;
+        x = Math.max(half, Math.min(worldWidth - half, x));
+        y = Math.max(half, Math.min(worldHeight - half, y));
+    }
+
     /** Begins the death animation; the zombie stops chasing once dead. */
     public void kill() {
         if (state == State.DEATH) {
@@ -610,13 +1059,166 @@ class Enemy {
     }
 
     /**
+     * Registers a melee hit: flashes the zombie red, plays the one-shot hit
+     * animation (interrupting whatever it was doing, except death), and spawns a
+     * burst of 2D pixel-art blood at the given world point. No health/death logic
+     * is applied yet.
+     *
+     * @param sourceX world x the blow came from (player centre), used to bias the
+     *                blood spray direction
+     * @param sourceY world y the blow came from
+     */
+    public void takeHit(float sourceX, float sourceY) {
+        if (state == State.DEATH) {
+            return;
+        }
+        health -= MELEE_DAMAGE;
+        flashMillis = FLASH_DURATION;
+        boolean killing = health <= 0;
+        // The killing blow gets a far bigger, gushier splatter.
+        spawnBlood(sourceX, sourceY, killing);
+        if (killing) {
+            health = 0;
+            // Killing blow: skip the hit pose and go straight to the death animation.
+            kill();
+            return;
+        }
+        state = State.HIT;
+        Animation h = facingLeft ? hitLeft : hitRight;
+        h.reset();
+    }
+
+    /** Current zombie health (0..MAX_HEALTH), used by the HUD. */
+    public int getHealth() {
+        return health;
+    }
+
+    public int getMaxHealth() {
+        return MAX_HEALTH;
+    }
+
+    /**
+     * Spawns a violent pixel-art blood spray biased away from the blow source. Tuned to
+     * read as "adamant"/gory: lots of chunky droplets, a wide fan, fast outward velocity,
+     * varied red tones and elongated motion streaks. When {@code killing} is true the
+     * burst is dramatically amplified (extra drops, bigger sizes, a geyser pop) so the
+     * death blow really splatters.
+     */
+    private void spawnBlood(float sourceX, float sourceY, boolean killing) {
+        // Spray roughly along the hit direction (away from the attacker), fanned out.
+        float dirX = x - sourceX;
+        float dirY = y - sourceY;
+        float len = (float) Math.sqrt(dirX * dirX + dirY * dirY);
+        if (len < 1e-3f) {
+            dirX = facingLeft ? -1f : 1f;
+            dirY = 0f;
+        } else {
+            dirX /= len;
+            dirY /= len;
+        }
+        // Base ~28 drops, ~90 on the killing blow.
+        int drops = killing ? 60 + bloodRandom.nextInt(30) : 22 + bloodRandom.nextInt(14);
+        // Wider fan + faster spray when it's the killing blow.
+        double fan = killing ? (Math.PI * 1.4) : (Math.PI / 1.2);
+        float spdMin = killing ? 120f : 80f;
+        float spdVar = killing ? 360f : 240f;
+        for (int i = 0; i < drops; i++) {
+            // Fan the velocity around the hit direction.
+            double spread = (bloodRandom.nextDouble() - 0.5) * fan;
+            double cos = Math.cos(spread);
+            double sin = Math.sin(spread);
+            float nvx = (float) (dirX * cos - dirY * sin);
+            float nvy = (float) (dirX * sin + dirY * cos);
+            float spd = spdMin + bloodRandom.nextFloat() * spdVar; // map px / second
+            nvx *= spd;
+            nvy *= spd;
+            // Upward-outward pop (geyser-ish on the kill), then gravity pulls it down.
+            nvy -= (killing ? 80f : 35f) + bloodRandom.nextFloat() * (killing ? 120f : 60f);
+            int life = 320 + bloodRandom.nextInt(killing ? 420 : 260); // ms
+            int size = 2 + bloodRandom.nextInt(killing ? 5 : 3); // source-art pixels (chunky)
+            // ~45% of drops are fast motion streaks for a spray feel.
+            boolean streak = bloodRandom.nextFloat() < 0.45f;
+            int tone = bloodRandom.nextInt(3); // arterial / mid / clotted
+            blood.add(new BloodParticle(x, y - 6f, nvx, nvy, life, size, tone, streak));
+        }
+    }
+
+    /** Advances blood particles (and prunes dead ones) by the frame delta. */
+    private void updateBlood(long deltaMillis) {
+        float dt = deltaMillis / 1000f;
+        final float gravity = 520f; // px / s^2
+        for (int i = blood.size() - 1; i >= 0; i--) {
+            BloodParticle p = blood.get(i);
+            p.vy += gravity * dt;
+            p.x += p.vx * dt;
+            p.y += p.vy * dt;
+            p.life -= (int) deltaMillis;
+            if (p.life <= 0) {
+                blood.remove(i);
+            }
+        }
+    }
+
+    /**
+     * Returns a red-tinted copy of a sprite for the hit flash: opaque pixels are
+     * multiplied toward pure red while the alpha (silhouette) is preserved, so the
+     * flash reads as the actual sprite shape rather than a flat rectangle.
+     */
+    private static BufferedImage redTint(BufferedImage src) {
+        int w = src.getWidth();
+        int h = src.getHeight();
+        BufferedImage out = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
+        for (int py = 0; py < h; py++) {
+            for (int px = 0; px < w; px++) {
+                int argb = src.getRGB(px, py);
+                int a = (argb >>> 24) & 0xFF;
+                if (a == 0) {
+                    out.setRGB(px, py, 0);
+                    continue;
+                }
+                int r = (argb >>> 16) & 0xFF;
+                int g = (argb >>> 8) & 0xFF;
+                int b = argb & 0xFF;
+                // Brighten the red channel and crush green/blue but keep some shape
+                // via luminance so pixel detail remains visible while glowing red.
+                int lum = (r + g + b) / 3;
+                int nr = Math.min(255, 170 + lum / 2);
+                int ng = lum / 4;
+                int nb = lum / 4;
+                out.setRGB(px, py, (a << 24) | (nr << 16) | (ng << 8) | nb);
+            }
+        }
+        return out;
+    }
+
+    /**
      * Advances the zombie: steers toward the player, picks the matching animation,
      * and plays it. When one-shot states (hit/death) finish, it returns to idle.
      */
     public void update(long deltaMillis, Player player, int worldWidth, int worldHeight) {
+        // Visual effects tick regardless of state.
+        if (flashMillis > 0) {
+            flashMillis -= (int) deltaMillis;
+        }
+        updateBlood(deltaMillis);
+
         if (state == State.DEATH) {
             Animation d = facingLeft ? deathLeft : deathRight;
             d.update(deltaMillis);
+            // Once the collapse finishes, flicker a couple of times and disappear.
+            if (d.isFinished() && !vanishing && !gone) {
+                vanishing = true;
+                vanishMillis = VANISH_DURATION;
+                vanishClock = 0;
+            }
+            if (vanishing && !gone) {
+                vanishClock += deltaMillis;
+                vanishMillis -= (int) deltaMillis;
+                if (vanishMillis <= 0) {
+                    vanishing = false;
+                    gone = true;
+                }
+            }
             return;
         }
         if (state == State.HIT) {
@@ -627,14 +1229,53 @@ class Enemy {
             }
             return;
         }
+        // With the human dead, the zombie loses its quarry: stop chasing/swinging and
+        // just idle in place. (Death/hit one-shots above are allowed to finish first.)
+        if (player != null && player.isDead()) {
+            state = State.IDLE;
+            (facingLeft ? idleLeft : idleRight).update(deltaMillis);
+            return;
+        }
         if (state == State.ATTACK) {
-            Animation atk = facingLeft ? attackLeft : attackRight;
-            atk.update(deltaMillis);
-            // One-shot: return to idle once the swing finishes, so the zombie can
-            // re-approach and attack again.
-            if (atk.isFinished()) {
-                state = State.IDLE;
+            // If the player has crowded right on top of us (closer than personal
+            // space), break out of the swing and shuffle backward to reopen the gap.
+            if (player != null && distanceTo(player) <= BACKOFF_TRIGGER) {
+                state = State.RECOIL;
+                // fall through to the RECOIL handler below this frame
+            } else {
+                Animation atk = facingLeft ? attackLeft : attackRight;
+                atk.update(deltaMillis);
+                // One-shot: return to idle once the swing finishes, so the zombie can
+                // re-approach and attack again.
+                if (atk.isFinished()) {
+                    state = State.IDLE;
+                }
+                return;
             }
+        }
+
+        // Back-off: keep facing the player and walk backwards (using the walk cycle)
+        // until enough room has reopened, then resume normal behaviour. The player is
+        // never pushed; only the zombie gives ground.
+        if (state == State.RECOIL) {
+            float rdx = player.getX() - x;
+            float rdy = player.getY() - y;
+            float rdist = (float) Math.sqrt(rdx * rdx + rdy * rdy);
+            // Still look at the player while retreating.
+            facingLeft = rdx < 0f;
+
+            if (rdist >= BACKOFF_RELEASE) {
+                state = State.IDLE; // room restored; the chase will re-engage next frame
+            } else if (rdist > 1f) {
+                // Step directly away from the player.
+                float dt = deltaMillis / 1000f;
+                x -= (rdx / rdist) * backoffSpeed * dt;
+                y -= (rdy / rdist) * backoffSpeed * dt;
+                int half = spriteDrawSize / 2;
+                x = Math.max(half, Math.min(worldWidth - half, x));
+                y = Math.max(half, Math.min(worldHeight - half, y));
+            }
+            (facingLeft ? walkLeft : walkRight).update(deltaMillis);
             return;
         }
 
@@ -656,6 +1297,7 @@ class Enemy {
             // player rather than overlapping (and being hidden behind) its sprite.
             if (dist <= ATTACK_RANGE) {
                 state = State.ATTACK;
+                attackJustStarted = true;
                 Animation atk = facingLeft ? attackLeft : attackRight;
                 atk.reset();
                 atk.update(deltaMillis);
@@ -684,15 +1326,104 @@ class Enemy {
         return state == State.ATTACK;
     }
 
+    /**
+     * Returns true exactly once per swing, on the frame the zombie begins its
+     * attack. The game loop uses this to test whether the player is blocking and,
+     * if so, deflect the blow.
+     */
+    public boolean consumeAttackStart() {
+        boolean v = attackJustStarted;
+        attackJustStarted = false;
+        return v;
+    }
+
+    /**
+     * Called when the player blocks this zombie's swing: cancels the attack and
+     * makes the zombie stumble backward (a snappier RECOIL) so the block visibly
+     * deflects it. No health/damage is applied.
+     */
+    public void blockedBackoff() {
+        if (state == State.DEATH) {
+            return;
+        }
+        recoilFromBlock();
+    }
+
+    /** True when the zombie has fully vanished and should no longer be drawn or affect the scene. */
+    public boolean isGone() {
+        return gone;
+    }
+
     /** Draws the zombie; same coordinate transform convention as Player.draw. */
     public void draw(Graphics2D g, double scale, int offsetX, int offsetY) {
+        // Once vanished, the corpse has disappeared entirely.
+        if (gone) {
+            return;
+        }
+        // Post-death vanish: skip drawing on alternating windows so it flickers out.
+        if (vanishing && (vanishClock / 120L) % 2 == 1) {
+            return;
+        }
         Animation a = currentAnimation();
         BufferedImage frame = a.currentFrame();
+        // While flashing red, draw the tinted silhouette instead of the raw sprite.
+        if (flashMillis > 0) {
+            frame = redTint(frame);
+        }
         int drawSize = (int) Math.round(spriteDrawSize * scale);
         int half = drawSize / 2;
         int sx = offsetX + (int) Math.round(x * scale) - half;
         int sy = offsetY + (int) Math.round(y * scale) - half;
         g.drawImage(frame, sx, sy, drawSize, drawSize, null);
+    }
+
+    /**
+     * Draws the blood particles as chunky axis-aligned squares in panel space.
+     * Uses NEAREST_NEIGHBOR-friendly plain fills so they stay crisp pixel art.
+     * Call after the sprites so the spray reads as on top of the zombie.
+     */
+    public void drawBlood(Graphics2D g, double scale, int offsetX, int offsetY) {
+        if (blood.isEmpty()) {
+            return;
+        }
+        for (BloodParticle p : blood) {
+            int size = Math.max(2, (int) Math.round(p.size * scale));
+            int px = offsetX + (int) Math.round(p.x * scale) - size / 2;
+            int py = offsetY + (int) Math.round(p.y * scale) - size / 2;
+            // Darken + desaturate toward clotted as the particle ages for depth.
+            int fade = Math.max(110, Math.min(255, (int) (255f * p.life / p.maxLife)));
+            // Three arterial tones: bright, mid, dark clotted.
+            java.awt.Color base;
+            if (p.tone == 0) {
+                base = new java.awt.Color(220, 24, 30, fade);
+            } else if (p.tone == 1) {
+                base = new java.awt.Color(170, 12, 18, fade);
+            } else {
+                base = new java.awt.Color(110, 6, 12, fade);
+            }
+            g.setColor(base);
+            if (p.streak) {
+                // Motion streak: stamp a short line of squares back along velocity so
+                // fast droplets read as pixel-art splatter trails.
+                float vlen = (float) Math.sqrt(p.vx * p.vx + p.vy * p.vy);
+                if (vlen > 1e-3f) {
+                    float ux = p.vx / vlen;
+                    float uy = p.vy / vlen;
+                    int lenPx = Math.max(size, (int) Math.round(vlen * scale * 0.035f));
+                    int steps = Math.max(2, lenPx / Math.max(1, size));
+                    for (int s = 0; s <= steps; s++) {
+                        int sxp = px - (int) Math.round(ux * (s * size * 0.9f));
+                        int syp = py - (int) Math.round(uy * (s * size * 0.9f));
+                        int ss = Math.max(1, size - (s * size) / (steps + 1)); // taper
+                        g.fillRect(sxp, syp, ss, ss);
+                    }
+                } else {
+                    g.fillRect(px, py, size, size);
+                }
+            } else {
+                g.fillRect(px, py, size, size);
+            }
+        }
     }
 
     private Animation currentAnimation() {
@@ -701,9 +1432,71 @@ class Enemy {
             case HIT:    return facingLeft ? hitLeft : hitRight;
             case ATTACK: return facingLeft ? attackLeft : attackRight;
             case WALK:   return facingLeft ? walkLeft : walkRight;
+            // A back-off reuses the walk cycle (the zombie "faces" the player and
+            // shuffles in reverse), so RECOIL animates exactly like WALK.
+            case RECOIL: return facingLeft ? walkLeft : walkRight;
             case IDLE:
             default:     return facingLeft ? idleLeft : idleRight;
         }
+    }
+}
+
+/**
+ * A single short-lived 2D pixel-art blood droplet. Positions and velocities are
+ * in map-image pixel space (the same units as sprite centres) so they transform
+ * with the scene. {@code size} is in source-art pixels (rendered chunky).
+ */
+/**
+ * A single short-lived reflective glint spark for the block FX. Positions and
+ * velocities are in map-image pixel space (like BloodParticle). {@code silver}
+ * picks the cool-metal tint versus pure white.
+ */
+class SparkFx {
+    float x;
+    float y;
+    float vx;
+    float vy;
+    int life;
+    final int maxLife;
+    final int size;
+    final boolean silver;
+
+    SparkFx(float x, float y, float vx, float vy, int lifeMillis, int size, boolean silver) {
+        this.x = x;
+        this.y = y;
+        this.vx = vx;
+        this.vy = vy;
+        this.life = lifeMillis;
+        this.maxLife = lifeMillis;
+        this.size = size;
+        this.silver = silver;
+    }
+}
+
+class BloodParticle {
+    float x;
+    float y;
+    float vx;
+    float vy;
+    int life;
+    final int maxLife;
+    final int size;
+    /** Red shade variant: 0 = bright arterial, 1 = mid, 2 = dark clotted. */
+    final int tone;
+    /** When true the droplet is drawn as an elongated motion streak, not a dot. */
+    final boolean streak;
+
+    BloodParticle(float x, float y, float vx, float vy, int lifeMillis, int size,
+            int tone, boolean streak) {
+        this.x = x;
+        this.y = y;
+        this.vx = vx;
+        this.vy = vy;
+        this.life = lifeMillis;
+        this.maxLife = lifeMillis;
+        this.size = size;
+        this.tone = tone;
+        this.streak = streak;
     }
 }
 
@@ -737,6 +1530,32 @@ class GamePanel extends JPanel implements Runnable {
     private volatile boolean showCoords = true;
     private volatile int mousePanelX = -1;
     private volatile int mousePanelY = -1;
+
+    /**
+     * Damage feedback overlays. {@code hitFlashMillis} drives a quick red screen-edge
+     * flash on each hit; the redder full-frame vignette scales with missing health.
+     * The heart-pop frames + {@code deathOverlayMillis} drive the on-death red screen
+     * and centered "life lost" heart animation.
+     */
+    private static final int HIT_FLASH_DURATION = 380;
+    private int hitFlashMillis = 0;
+    private final java.util.List<BufferedImage> heartFrames = new java.util.ArrayList<>();
+    private static final int HEART_FRAME_MS = 110;
+    private int deathOverlayMillis = 0;
+    private static final int DEATH_FADE_IN_MS = 700;
+    /** Delay after the death flicker ends before the heart pops (ms). */
+    private static final int HEART_START_DELAY = 300;
+
+    /**
+     * Health-bar UI (top-right): {@code barUnder} is the empty track, {@code barFill}
+     * the red health fill (clipped to the player's health ratio), and {@code barOver}
+     * the frame drawn on top. {@code HEALTH_BAR_PAD} keeps the widget off the exact
+     * corner so it reads as spaced/padded HUD furniture.
+     */
+    private BufferedImage barUnder;
+    private BufferedImage barFill;
+    private BufferedImage barOver;
+    private static final int HEALTH_BAR_PAD = 24;
 
     public GamePanel(String mapPath, Player player) {
         this(mapPath, new Dimension(1100, 850), player, null);
@@ -799,6 +1618,69 @@ class GamePanel extends JPanel implements Runnable {
                 }
             }
         });
+
+        loadHeartFrames();
+        loadHealthBar();
+    }
+
+    /**
+     * Loads the plain health-bar assets (empty track, red fill, frame) from the sprites
+     * directory. Best-effort: if any file is missing the bar simply isn't drawn.
+     */
+    private void loadHealthBar() {
+        try {
+            barUnder = ImageIO.read(new File(Main.SPRITE_DIR + "/bar_plain_under.png"));
+            barFill = ImageIO.read(new File(Main.SPRITE_DIR + "/fill_plain_health.png"));
+            barOver = ImageIO.read(new File(Main.SPRITE_DIR + "/bar_plain_over.png"));
+        } catch (IOException e) {
+            System.err.println("Health bar assets not loaded: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Loads the 8-frame heart-pop strip (assets/sprites/heart_pop_strip8.png, 768x96 =
+     * 8 tiles of 96x96) used for the on-death "life lost" animation. Best-effort: if the
+     * file is missing the death screen still shows the red overlay, just without hearts.
+     */
+    private void loadHeartFrames() {
+        try {
+            BufferedImage strip = ImageIO.read(new File(Main.SPRITE_DIR + "/heart_pop_strip8.png"));
+            if (strip == null) {
+                return;
+            }
+            int frameW = strip.getWidth() / 8;
+            for (int i = 0; i < 8; i++) {
+                BufferedImage tile = new BufferedImage(frameW, strip.getHeight(), BufferedImage.TYPE_INT_ARGB);
+                Graphics2D g = tile.createGraphics();
+                g.drawImage(strip, 0, 0, frameW, strip.getHeight(),
+                        i * frameW, 0, (i + 1) * frameW, strip.getHeight(), null);
+                g.dispose();
+                heartFrames.add(tile);
+            }
+        } catch (IOException e) {
+            System.err.println("Heart pop strip not loaded: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Advances the screen-overlay timers: triggers the red edge-flash pulse when the
+     * player was just hit, decays it, and starts/advances the on-death overlay once the
+     * death-flicker finishes (so the red screen + heart pop appear AFTER the corpse blinks).
+     */
+    private void tickOverlays(long deltaMillis) {
+        if (player.consumeHitFlash()) {
+            hitFlashMillis = HIT_FLASH_DURATION;
+        }
+        if (hitFlashMillis > 0) {
+            hitFlashMillis -= (int) deltaMillis;
+            if (hitFlashMillis < 0) {
+                hitFlashMillis = 0;
+            }
+        }
+        if (player.isDead() && player.getDeathFlickerMillis() <= 0) {
+            // Flicker window finished: begin (0 -> 1) then accumulate the overlay clock.
+            deathOverlayMillis = deathOverlayMillis == 0 ? 1 : deathOverlayMillis + (int) deltaMillis;
+        }
     }
 
     private BufferedImage loadMap(String path) {
@@ -843,6 +1725,9 @@ class GamePanel extends JPanel implements Runnable {
                 if (enemy != null) {
                     enemy.update(deltaMillis, player, mapImage.getWidth(), mapImage.getHeight());
                 }
+                resolveMelee();
+                resolveBlock();
+                tickOverlays(deltaMillis);
             }
             repaint();
 
@@ -856,6 +1741,87 @@ class GamePanel extends JPanel implements Runnable {
                     running = false;
                 }
             }
+        }
+    }
+
+    /**
+     * Center-to-center distance (map px) within which the player's melee swing can
+     * connect. Kept close to the zombie's own striking distance so combat feels
+     * reciprocal.
+     */
+    private static final float MELEE_RANGE = 120f;
+
+    /** Health the human loses from a single unblocked zombie hit. */
+    private static final int ZOMBIE_DAMAGE = 10;
+
+    /**
+     * Runs the player's melee hit-check for the frame the swing starts. If the
+     * enemy is dead it is skipped. Otherwise, any enemy within {@link #MELEE_RANGE}
+     * AND in front of the player's facing is put into its hit state (red flash +
+     * blood). Only distance + facing are used for now; there is no health or death.
+     */
+    private void resolveMelee() {
+        if (enemy == null || player == null || !player.consumeAttackStart()) {
+            return;
+        }
+        float dx = enemy.getX() - player.getX();
+        float dy = enemy.getY() - player.getY();
+        float dist = (float) Math.sqrt(dx * dx + dy * dy);
+        if (dist > MELEE_RANGE) {
+            return;
+        }
+        // Require the zombie to be in front of the player's facing so a swing only
+        // hits what the player is actually pointing at (single enemy for now).
+        if (!isInFront(dx, dy, player.getFacing())) {
+            return;
+        }
+        enemy.takeHit(player.getX(), player.getY());
+    }
+
+    /**
+     * Handles a successful block. On the frame a zombie swing starts, if the player
+     * is holding guard and the zombie is within striking distance, the blow is
+     * deflected: the zombie stumbles backward and a reflective silver/white FX
+     * bursts at the point between them. Always consumes the zombie's attack-start
+     * latch so it fires only once per swing.
+     */
+    private void resolveBlock() {
+        if (enemy == null || player == null) {
+            return;
+        }
+        // Consume the latch every frame; only act if this was a real swing start.
+        if (!enemy.consumeAttackStart()) {
+            return;
+        }
+        if (player.isDead() || enemy.isDead()) {
+            return;
+        }
+        float dx = enemy.getX() - player.getX();
+        float dy = enemy.getY() - player.getY();
+        float dist = (float) Math.sqrt(dx * dx + dy * dy);
+        if (dist > MELEE_RANGE) {
+            return; // too far; the swing just whiffs
+        }
+        if (player.isBlocking()) {
+            // Deflect: impact roughly midway, biased toward the player's guard.
+            float impactX = player.getX() + dx * 0.6f;
+            float impactY = player.getY() + dy * 0.6f;
+            player.triggerBlockFx(impactX, impactY);
+            enemy.blockedBackoff();
+        } else {
+            // Unblocked hit in range: the zombie bites for ZOMBIE_DAMAGE.
+            player.takeDamage(ZOMBIE_DAMAGE);
+        }
+    }
+
+    /** True when the offset (dx, dy) from player to target lies within a ~180° cone. */
+    private static boolean isInFront(float dx, float dy, Direction facing) {
+        switch (facing) {
+            case DOWN:  return dy > 0f && dy >= Math.abs(dx);
+            case UP:    return dy < 0f && -dy >= Math.abs(dx);
+            case LEFT:  return dx < 0f && -dx >= Math.abs(dy);
+            case RIGHT: return dx > 0f && dx >= Math.abs(dy);
+            default:    return true;
         }
     }
 
@@ -900,11 +1866,231 @@ class GamePanel extends JPanel implements Runnable {
                 player.draw(g2d, scale, offsetX, offsetY);
             }
         }
+        // Blood spray sits on top of everything so it reads as foreground gore.
+        if (enemy != null) {
+            enemy.drawBlood(g2d, scale, offsetX, offsetY);
+        }
+        // Reflective block FX draws on top so the deflection flash reads as a highlight.
+        if (player != null) {
+            player.drawBlockFx(g2d, scale, offsetX, offsetY);
+        }
+
+        // Screen-space damage feedback: a red edge outline that flashes on each hit and a
+        // redder vignette/tone as health drops. Drawn over the scene but under the HUD.
+        if (player != null) {
+            paintDamageVignette(g2d, panelW, panelH);
+        }
+        // On-death semi-transparent red screen with the centered heart-pop animation.
+        if (player != null && deathOverlayMillis > 0) {
+            paintDeathScreen(g2d, panelW, panelH);
+        }
+
+        // Health bar HUD (top-right, padded). Drawn above the red overlays so it stays
+        // legible, but the vignette still tints the scene around it.
+        if (player != null) {
+            paintHealthBar(g2d, panelW);
+        }
 
         if (showCoords) {
             paintCoordOverlay(g2d, panelW, panelH);
         }
         g2d.dispose();
+    }
+
+    /**
+     * Draws the player's health bar in the top-right corner, padded away from the exact
+     * edge by {@link #HEALTH_BAR_PAD}. Three plain-asset layers are composited: the empty
+     * track (under), the red fill clipped to the current health ratio, and the frame
+     * (over). The red fill's width is proportional to {@code player.getHealthRatio()} so
+     * it shrinks from full to empty as the survivor takes damage.
+     */
+    private void paintHealthBar(Graphics2D g2d, int panelW) {
+        if (barUnder == null || barFill == null || barOver == null) {
+            return;
+        }
+        // The fill (240x24) is inset 8px inside the 256x40 frame on every side.
+        final int inset = (barUnder.getWidth() - barFill.getWidth()) / 2;
+        final int insetY = (barUnder.getHeight() - barFill.getHeight()) / 2;
+
+        int barX = panelW - HEALTH_BAR_PAD - barUnder.getWidth();
+        int barY = HEALTH_BAR_PAD;
+        if (barX < HEALTH_BAR_PAD) {
+            barX = HEALTH_BAR_PAD; // panel too narrow: pin to the left padding instead
+        }
+
+        Object prevInterp = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+
+        // Empty track.
+        g2d.drawImage(barUnder, barX, barY, null);
+
+        // Red fill, clipped on the right to the health ratio (0..1).
+        float ratio = Math.max(0f, Math.min(1f, player.getHealthRatio()));
+        int fillW = Math.round(barFill.getWidth() * ratio);
+        if (fillW > 0) {
+            java.awt.Shape oldClip = g2d.getClip();
+            g2d.clip(new java.awt.Rectangle(barX + inset, barY + insetY, fillW, barFill.getHeight()));
+            g2d.drawImage(barFill, barX + inset, barY + insetY, null);
+            g2d.setClip(oldClip);
+        }
+
+        // Frame on top.
+        g2d.drawImage(barOver, barX, barY, null);
+
+        if (prevInterp != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prevInterp);
+        }
+    }
+
+    /**
+     * Draws the damage vignette: a translucent red radial that is clear in the middle and
+     * red at the screen edges. The edge strength scales with missing health (so the screen
+     * reads redder as the survivor is hurt), and spikes briefly via {@code hitFlashMillis}
+     * each time a hit lands. A faint full-frame red tint also grows with missing health.
+     */
+    private void paintDamageVignette(Graphics2D g2d, int panelW, int panelH) {
+        float missing = 1f - player.getHealthRatio();           // 0 (full) -> 1 (near dead)
+        float flash = hitFlashMillis > 0 ? hitFlashMillis / (float) HIT_FLASH_DURATION : 0f;
+
+        // Pixelated vignette: instead of a smooth radial gradient we fill a coarse grid of
+        // chunky squares whose red alpha ramps from clear at the centre to strong at the
+        // edges. Strength rises with missing health and spikes on a hit (flash), giving a
+        // retro blocky "hurt" border rather than a soft glow.
+        final int CELL = 16;
+        float cx = panelW / 2f;
+        float cy = panelH / 2f;
+        float maxDist = (float) Math.hypot(cx, cy);
+        int baseStrength = (int) Math.min(235f, 70f * missing + 175f * flash + 22f);
+        for (int gy = 0; gy < panelH; gy += CELL) {
+            for (int gx = 0; gx < panelW; gx += CELL) {
+                float dx = (gx + CELL / 2f) - cx;
+                float dy = (gy + CELL / 2f) - cy;
+                float d = (float) Math.hypot(dx, dy) / maxDist; // 0 centre -> ~1 corner
+                // Quantise so the ramp is banded/blocky, and only show the outer region.
+                if (d < 0.45f) {
+                    continue;
+                }
+                float band = Math.min(1f, (d - 0.45f) / 0.55f);
+                band = (int) (band * 5f) / 5f; // 5 coarse steps
+                int a = (int) (baseStrength * band);
+                if (a <= 0) {
+                    continue;
+                }
+                g2d.setColor(new java.awt.Color(190, 0, 0, a));
+                int w = Math.min(CELL, panelW - gx);
+                int h = Math.min(CELL, panelH - gy);
+                g2d.fillRect(gx, gy, w, h);
+            }
+        }
+
+        // Pixel rim while the hit flash is active: a single-cell-thick border of squares
+        // along the screen edge, painted in ONE pass over the grid so corner cells are
+        // never double-blended (the old two-loop version overlapped at the corners,
+        // making the border look too wide and lumpy). Alpha is quantised so the fade
+        // steps down in chunky pixel-art bands.
+        if (flash > 0f) {
+            int a = (int) (200f * flash);
+            a = (a / 25) * 25;
+            if (a > 0) {
+                g2d.setColor(new java.awt.Color(255, 60, 60, a));
+                for (int gy = 0; gy < panelH; gy += CELL) {
+                    for (int gx = 0; gx < panelW; gx += CELL) {
+                        boolean edge = gx < CELL || gx + CELL >= panelW
+                                || gy < CELL || gy + CELL >= panelH;
+                        if (edge) {
+                            int w = Math.min(CELL, panelW - gx);
+                            int h = Math.min(CELL, panelH - gy);
+                            g2d.fillRect(gx, gy, w, h);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Draws the on-death screen: a semi-transparent red wash that fades in, then the
+     * heart-pop strip plays big in the centre once the corpse's flicker finishes. Adds a
+     * radial glow, an overshoot "pop" scale and an expanding shockwave ring for flair.
+     */
+    private void paintDeathScreen(Graphics2D g2d, int panelW, int panelH) {
+        // Fade the red wash in over DEATH_FADE_IN_MS, then hold.
+        float fade = Math.min(1f, deathOverlayMillis / (float) DEATH_FADE_IN_MS);
+        g2d.setColor(new java.awt.Color(120, 0, 0, (int) (150f * fade)));
+        g2d.fillRect(0, 0, panelW, panelH);
+
+        if (heartFrames.isEmpty()) {
+            return;
+        }
+        int heartElapsed = deathOverlayMillis - HEART_START_DELAY;
+        if (heartElapsed < 0) {
+            return; // wait for the flicker + small delay before the heart pops
+        }
+
+        int frameIdx = Math.min(heartFrames.size() - 1, heartElapsed / HEART_FRAME_MS);
+        BufferedImage heart = heartFrames.get(frameIdx);
+
+        float cx = panelW / 2f;
+        float cy = panelH / 2f;
+        float base = Math.min(panelW, panelH) * 0.34f;
+
+        // Overshoot "pop" scale in the first ~420ms, then a gentle idle pulse.
+        float appear = Math.min(1f, heartElapsed / 420f);
+        float scale = easeOutBack(appear);
+        if (appear >= 1f) {
+            scale *= 1f + 0.04f * (float) Math.sin((heartElapsed - 420f) / 260f);
+        }
+        float size = base * scale;
+        if (size < 1f) {
+            size = 1f;
+        }
+
+        // Soft glow behind the heart.
+        float glowR = size * 0.95f;
+        java.awt.Color glowClear = new java.awt.Color(255, 120, 120, 0);
+        java.awt.Color glow = new java.awt.Color(255, 90, 90, (int) (150f * appear));
+        g2d.setPaint(new java.awt.RadialGradientPaint(cx, cy, Math.max(1f, glowR),
+                new float[] { 0f, 1f }, new java.awt.Color[] { glow, glowClear }));
+        g2d.fill(new java.awt.geom.Ellipse2D.Float(cx - glowR, cy - glowR, glowR * 2, glowR * 2));
+
+        // Expanding pixel-art shockwave ring for the first ~700ms: instead of a smooth
+        // anti-aliased oval we stamp chunky squares around the circumference so the
+        // effect matches the retro pixel style. The step grows as the ring expands.
+        if (heartElapsed < 700) {
+            float ringP = heartElapsed / 700f;
+            int ringA = (int) (180f * (1f - ringP));
+            int cell = Math.max(4, (int) (size * 0.05f));
+            // Snap the expanding radius to whole cell steps so the shockwave jumps in
+            // discrete pixel increments (pixel animation) rather than sliding smoothly.
+            int ringR = (int) Math.round(size * (0.6f + 1.2f * ringP) / cell) * cell;
+            g2d.setColor(new java.awt.Color(255, 210, 210, ringA));
+            int steps = Math.max(12, (int) Math.round(2f * Math.PI * ringR / Math.max(1, cell)));
+            int icx = (int) cx;
+            int icy = (int) cy;
+            for (int i = 0; i < steps; i++) {
+                double ang = (i / (double) steps) * Math.PI * 2.0;
+                int px = icx + (int) Math.round(Math.cos(ang) * ringR) - cell / 2;
+                int py = icy + (int) Math.round(Math.sin(ang) * ringR) - cell / 2;
+                g2d.fillRect(px, py, cell, cell);
+            }
+        }
+
+        // The heart itself, crisp pixel art (nearest-neighbour) centred.
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        g2d.drawImage(heart, (int) (cx - size / 2f), (int) (cy - size / 2f),
+                (int) size, (int) size, null);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+    }
+
+    /** Back-easing for the heart's overshoot "pop" (grows past 1 then settles). */
+    private static float easeOutBack(float x) {
+        final float c1 = 1.70158f;
+        final float c3 = c1 + 1f;
+        float p = x - 1f;
+        return 1f + c3 * p * p * p + c1 * p * p;
     }
 
     /**
