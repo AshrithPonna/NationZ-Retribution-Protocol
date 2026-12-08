@@ -63,8 +63,11 @@ public class Main {
         SpriteSheet top = SpriteSheet.load(SPRITE_DIR + "/scientist_top.png", 48, 48);
         Player player = new Player(legs, top, 960, 760, 5, 1);
         SpriteSheet zombie = SpriteSheet.load(SPRITE_DIR + "/zombie.png", 32, 32);
-        Enemy enemy = new Enemy(zombie, 500, 500);
-        return new GamePanel(MAP_DIR + "/01_survivor_safehouse_furnished_2x.png", player, enemy);
+        GamePanel panel = new GamePanel(MAP_DIR + "/01_survivor_safehouse_furnished_2x.png", player, null);
+        // Keep a live zombie at EVERY spawn point at once; each respawns at its own
+        // point shortly after it dies, so all of these spots are always occupied.
+        panel.setRespawnEnemy(zombie, new int[][] { { 376, 702 }, { 1356, 579 } });
+        return panel;
     }
 }
 
@@ -210,6 +213,15 @@ class Animation {
         finished = false;
     }
 
+    /**
+     * Index of the frame currently being displayed (0-based). Used to detect when a
+     * one-shot action like the zombie swing reaches its "strike" frame so a hit can
+     * be resolved at the correct moment in the animation rather than on frame 0.
+     */
+    public int getFrameIndex() {
+        return currentFrame;
+    }
+
     /** True once a non-looping animation has played through its last frame. */
     public boolean isFinished() {
         return finished;
@@ -237,6 +249,22 @@ class KeyInput implements KeyListener {
     private final Set<Integer> pressed = new HashSet<>();
 
     /**
+     * While true the input layer reports neutral: no movement, blocking, or attack,
+     * regardless of which keys are physically held. Used to lock player control during
+     * the intro cinematic; {@link #setLocked(boolean)} clears held keys when unlocking.
+     */
+    private volatile boolean locked = false;
+
+    /** Enables/disables player control; on unlock any stale held keys are cleared. */
+    public void setLocked(boolean value) {
+        locked = value;
+        if (!value) {
+            pressed.clear();
+            attackQueued = false;
+        }
+    }
+
+    /**
      * Latched flag set when the attack key (E) is pressed. The game loop consumes it
      * once per press via {@link #consumeAttack()} so holding E does not auto-repeat.
      */
@@ -261,7 +289,7 @@ class KeyInput implements KeyListener {
     }
 
     public boolean isDown(int keyCode) {
-        return pressed.contains(keyCode);
+        return !locked && pressed.contains(keyCode);
     }
 
     /** Unit-ish movement vector from held keys: x = right+, y = down+. */
@@ -297,6 +325,10 @@ class KeyInput implements KeyListener {
      * request. Drives the player's attack trigger from the game loop.
      */
     public boolean consumeAttack() {
+        if (locked) {
+            attackQueued = false;
+            return false;
+        }
         boolean a = attackQueued;
         attackQueued = false;
         return a;
@@ -359,6 +391,20 @@ class Player {
     private static final int RING_DURATION = 240;
     private final java.util.List<SparkFx> sparks = new java.util.ArrayList<>();
     private final java.util.Random fxRandom = new java.util.Random();
+
+    /**
+     * Parry system: {@code blockHeldMillis} counts how long the guard has been held,
+     * so a swing that lands within the first {@link #PARRY_WINDOW} ms of raising the
+     * block is a perfectly-timed PARRY (bigger, gold star burst + longer stun) rather
+     * than a plain block. {@code parryMillis}/{@code parryX}/{@code parryY} drive the
+     * on-screen pixel-art star when a parry fires.
+     */
+    private int blockHeldMillis = 0;
+    private static final int PARRY_WINDOW = 260;
+    private int parryMillis = 0;
+    private static final int PARRY_DURATION = 360;
+    private float parryX = 0f;
+    private float parryY = 0f;
 
     /** Movement speed in map-image pixels per second. */
     private float speed = 320f;
@@ -530,6 +576,9 @@ class Player {
         if (ringMillis > 0) {
             ringMillis -= (int) deltaMillis;
         }
+        if (parryMillis > 0) {
+            parryMillis -= (int) deltaMillis;
+        }
         updateSparks(deltaMillis);
 
         // Drive the on-death body flicker: advance the clock and count down the
@@ -573,12 +622,17 @@ class Player {
         }
 
         // Blocking holds a guard pose and locks movement (a planted stance).
+        boolean wasBlocking = blocking;
         blocking = input.isBlocking();
         if (blocking) {
+            // Track how long the guard has been held so a swing that connects within
+            // the first PARRY_WINDOW ms counts as a perfect-timed parry.
+            blockHeldMillis = wasBlocking ? blockHeldMillis + (int) deltaMillis : 0;
             moving = false;
             blockAnimations.get(facing).update(deltaMillis);
             return;
         }
+        blockHeldMillis = 0;
 
         float mx = input.moveX();
         float my = input.moveY();
@@ -673,6 +727,24 @@ class Player {
             int inner = (int) Math.round(radius * 0.62f / cell) * cell;
             pixelRing(g, cx, cy, inner, cell, new java.awt.Color(198, 205, 214, alpha));
         }
+        // Parry star: a chunky pixel-art 8-point star that pops outward (in discrete
+        // cell steps) at the impact point, bright gold with a white core. Only shown
+        // when a perfectly-timed block (parry) landed.
+        if (parryMillis > 0) {
+            float pt = 1f - (parryMillis / (float) PARRY_DURATION); // 0 -> 1
+            int pcx = offsetX + (int) Math.round(parryX * scale);
+            int pcy = offsetY + (int) Math.round(parryY * scale);
+            int base = (int) Math.round(spriteDrawSize * scale);
+            int pcell = Math.max(3, (int) Math.round(base * 0.06f));
+            // Fast pop-out then hold, snapped to whole-cell arm lengths for the
+            // stepped "pixel animation" feel.
+            float grow = pt < 0.35f ? (pt / 0.35f) : 1f;
+            int arm = (int) Math.round(base * (0.10f + 0.42f * grow) / pcell) * pcell;
+            int palpha = (int) Math.round(255f * (pt < 0.6f ? 1f : (1f - (pt - 0.6f) / 0.4f)));
+            pixelStar(g, pcx, pcy, arm, pcell, new java.awt.Color(255, 226, 120, palpha));
+            int core = (int) Math.round(arm * 0.55f / pcell) * pcell;
+            pixelStar(g, pcx, pcy, core, pcell, new java.awt.Color(255, 255, 255, palpha));
+        }
         for (SparkFx s : sparks) {
             int size = Math.max(1, (int) Math.round(s.size * scale));
             int px = offsetX + (int) Math.round(s.x * scale) - size / 2;
@@ -704,6 +776,59 @@ class Player {
             int px = cx + (int) Math.round(Math.cos(ang) * radius) - cell / 2;
             int py = cy + (int) Math.round(Math.sin(ang) * radius) - cell / 2;
             g.fillRect(px, py, cell, cell);
+        }
+    }
+
+    /**
+     * Draws a chunky pixel-art 8-point star centred at (cx, cy): a plus (axis arms)
+     * and a diagonal cross (X arms), each built from {@code cell}-sized squares
+     * stamped outward from the centre. The axis arms reach the full {@code arm}
+     * length and the diagonals a little shorter, giving the classic spark/star shape.
+     * All fills are axis-aligned squares, so it stays pixelated (no anti-aliasing).
+     */
+    private static void pixelStar(Graphics2D g, int cx, int cy, int arm, int cell,
+            java.awt.Color color) {
+        if (arm <= 0) {
+            return;
+        }
+        g.setColor(color);
+        // Axis arms (vertical + horizontal): stamp squares outward from the centre.
+        for (int d = 0; d <= arm; d += cell) {
+            g.fillRect(cx - cell / 2, cy + d - cell / 2, cell, cell);     // down
+            g.fillRect(cx - cell / 2, cy - d - cell / 2, cell, cell);     // up
+            g.fillRect(cx + d - cell / 2, cy - cell / 2, cell, cell);     // right
+            g.fillRect(cx - d - cell / 2, cy - cell / 2, cell, cell);     // left
+        }
+        // Diagonal arms (shorter) for the 8-point look.
+        int diag = (int) Math.round(arm * 0.62f / cell) * cell;
+        for (int d = cell; d <= diag; d += cell) {
+            g.fillRect(cx + d - cell / 2, cy + d - cell / 2, cell, cell);
+            g.fillRect(cx - d - cell / 2, cy + d - cell / 2, cell, cell);
+            g.fillRect(cx + d - cell / 2, cy - d - cell / 2, cell, cell);
+            g.fillRect(cx - d - cell / 2, cy - d - cell / 2, cell, cell);
+        }
+    }
+
+    /**
+     * Fires the parry FX: a bright pixel-art star burst at (impactX, impactY) plus a
+     * denser ring of white/gold sparks. Called by the game loop when the player blocks
+     * a swing within the tight parry window. Also (re)triggers the reflective ring so a
+     * parry reads as a stronger version of a normal block.
+     */
+    public void triggerParryFx(float impactX, float impactY) {
+        parryMillis = PARRY_DURATION;
+        parryX = impactX;
+        parryY = impactY;
+        ringMillis = RING_DURATION;
+        int count = 16 + fxRandom.nextInt(8);
+        for (int i = 0; i < count; i++) {
+            double ang = fxRandom.nextDouble() * Math.PI * 2f;
+            float spd = 150f + fxRandom.nextFloat() * 190f; // punchier than a normal block
+            float vx = (float) Math.cos(ang) * spd;
+            float vy = (float) Math.sin(ang) * spd;
+            int life = 220 + fxRandom.nextInt(140);
+            int size = 2 + fxRandom.nextInt(3);
+            sparks.add(new SparkFx(impactX, impactY, vx, vy, life, size, i % 3 != 0));
         }
     }
 
@@ -754,6 +879,15 @@ class Player {
     /** True while the player is holding the guard (block) pose. */
     public boolean isBlocking() {
         return blocking;
+    }
+
+    /**
+     * True when the guard has been held for no longer than {@link #PARRY_WINDOW} ms,
+     * i.e. the block was raised just in time. The game loop uses this to distinguish a
+     * perfectly-timed PARRY from a normal held block at the moment a swing strikes.
+     */
+    public boolean isInParryWindow() {
+        return blocking && blockHeldMillis <= PARRY_WINDOW;
     }
 
     /**
@@ -930,6 +1064,24 @@ class Enemy {
     private boolean attackJustStarted = false;
 
     /**
+     * Index (into the 14-frame swing) at which the zombie's arm finishes pulling
+     * back and begins the push-forward lunge. Damage / block / parry are all
+     * resolved when the swing reaches this frame, so the player is never punished
+     * during the wind-up.
+     */
+    private static final int STRIKE_FRAME = 6;
+
+    /** True once the current swing has already resolved its strike (no double hits). */
+    private boolean strikeResolved = false;
+
+    /**
+     * Latched for one frame when the swing reaches {@link #STRIKE_FRAME}; consumed by
+     * the game loop via {@link #consumeStrike()} so the hit/block check fires exactly
+     * once, at the push-forward moment.
+     */
+    private boolean strikeLatched = false;
+
+    /**
      * Longer, snappier recoil used when a swing is blocked by the player's guard,
      * selling the deflection with a bigger stumble than a normal back-off.
      */
@@ -955,12 +1107,21 @@ class Enemy {
     private int flashMillis = 0;
     private static final int FLASH_DURATION = 180;
 
+    /**
+     * Parry knockback velocity (map px/s). A successful parry shoves the zombie away
+     * from the player; the velocity is exponentially damped each frame in
+     * {@link #update(long, Player, int, int)} so the push slides then settles.
+     */
+    private float knockVx = 0f;
+    private float knockVy = 0f;
+    private static final float PARRY_PUSH_SPEED = 420f;
+
     /** Maximum and current zombie health. A melee swing takes 2; the zombie starts full. */
     public static final int MAX_HEALTH = 25;
     private int health = MAX_HEALTH;
 
     /** Damage applied to the zombie by a single player melee swing. */
-    private static final int MELEE_DAMAGE = 2;
+    public static final int MELEE_DAMAGE = 2;
 
     /**
      * Post-death "vanish": once the death animation finishes, the corpse flickers a
@@ -1088,6 +1249,39 @@ class Enemy {
         h.reset();
     }
 
+    /**
+     * A successful player parry: the zombie's landed swing is deflected so cleanly that
+     * it is knocked off-balance into its stagger (HIT) pose with an extended red flash,
+     * giving the player a free punish window. The zombie is also shoved backward away
+     * from the player (see {@code knockVx}/{@code knockVy}) so the parry visibly pushes
+     * it back a step. No health is lost by the player, and the zombie takes no damage
+     * from the parry itself.
+     *
+     * @param sourceX world x the parry came from (player centre), used for push direction
+     * @param sourceY world y the parry came from
+     */
+    public void parryStagger(float sourceX, float sourceY) {
+        if (state == State.DEATH) {
+            return;
+        }
+        state = State.HIT;
+        flashMillis = FLASH_DURATION * 2; // lingering flash sells the long stagger
+        // Knock the zombie directly away from the player who parried it.
+        float kdx = x - sourceX;
+        float kdy = y - sourceY;
+        float klen = (float) Math.sqrt(kdx * kdx + kdy * kdy);
+        if (klen < 1e-3f) {
+            kdx = facingLeft ? -1f : 1f;
+            kdy = 0f;
+            klen = 1f;
+        }
+        knockVx = (kdx / klen) * PARRY_PUSH_SPEED;
+        knockVy = (kdy / klen) * PARRY_PUSH_SPEED;
+        facingLeft = sourceX < x; // keep glaring at the player while staggering
+        Animation h = facingLeft ? hitLeft : hitRight;
+        h.reset();
+    }
+
     /** Current zombie health (0..MAX_HEALTH), used by the HUD. */
     public int getHealth() {
         return health;
@@ -1202,6 +1396,24 @@ class Enemy {
         }
         updateBlood(deltaMillis);
 
+        // Parry knockback: slide the zombie backward, damping quickly (runs in every
+        // live state so the push reads even while the stagger animation plays).
+        if (state != State.DEATH && (knockVx != 0f || knockVy != 0f)) {
+            float kdt = deltaMillis / 1000f;
+            x += knockVx * kdt;
+            y += knockVy * kdt;
+            float damp = (float) Math.pow(0.0025, kdt); // ~0.9 per frame at 60fps
+            knockVx *= damp;
+            knockVy *= damp;
+            if (Math.abs(knockVx) < 4f && Math.abs(knockVy) < 4f) {
+                knockVx = 0f;
+                knockVy = 0f;
+            }
+            int half = spriteDrawSize / 2;
+            x = Math.max(half, Math.min(worldWidth - half, x));
+            y = Math.max(half, Math.min(worldHeight - half, y));
+        }
+
         if (state == State.DEATH) {
             Animation d = facingLeft ? deathLeft : deathRight;
             d.update(deltaMillis);
@@ -1245,6 +1457,12 @@ class Enemy {
             } else {
                 Animation atk = facingLeft ? attackLeft : attackRight;
                 atk.update(deltaMillis);
+                // The blow actually lands on the push-forward frame (not the wind-up):
+                // latch a one-shot strike the first time the swing reaches STRIKE_FRAME.
+                if (!strikeResolved && atk.getFrameIndex() >= STRIKE_FRAME) {
+                    strikeResolved = true;
+                    strikeLatched = true;
+                }
                 // One-shot: return to idle once the swing finishes, so the zombie can
                 // re-approach and attack again.
                 if (atk.isFinished()) {
@@ -1298,6 +1516,9 @@ class Enemy {
             if (dist <= ATTACK_RANGE) {
                 state = State.ATTACK;
                 attackJustStarted = true;
+                // Fresh swing: arm the one-shot strike so it can re-fire next lunge.
+                strikeResolved = false;
+                strikeLatched = false;
                 Animation atk = facingLeft ? attackLeft : attackRight;
                 atk.reset();
                 atk.update(deltaMillis);
@@ -1334,6 +1555,18 @@ class Enemy {
     public boolean consumeAttackStart() {
         boolean v = attackJustStarted;
         attackJustStarted = false;
+        return v;
+    }
+
+    /**
+     * Returns true exactly once per swing, on the frame the zombie's arm reaches its
+     * push-forward (strike) pose. The game loop resolves damage / block / parry here,
+     * so the player is only ever hit (or can only block) when the blow actually lands,
+     * never during the wind-up.
+     */
+    public boolean consumeStrike() {
+        boolean v = strikeLatched;
+        strikeLatched = false;
         return v;
     }
 
@@ -1501,6 +1734,48 @@ class BloodParticle {
 }
 
 /**
+ * A coin dropped when a zombie is fully killed. It performs an 8-bit-style "intro"
+ * (drops in from slightly above with a small bounce), then spins in place on the
+ * ground using the first 7 frames of CoinAsset.png. When the player comes within a
+ * set radius it magnetises toward them, and on pickup it plays the last 4 frames of
+ * the sheet as a sparkle burst before vanishing.
+ *
+ * <p>This is a plain data holder; the game loop drives its physics/state machine so
+ * the pickup logic can read the player position and shared timing.
+ */
+class CoinPickup {
+    /** Lifecycle states. */
+    static final int DROPPING = 0; // intro fall + resting spin
+    static final int MAGNET = 1;   // travelling toward the player
+    static final int SPARKLE = 2;  // collected; playing the sparkle burst
+
+    /** Intro drop height (map px) and fall tuning (map px/s, map px/s^2). */
+    static final float DROP_HEIGHT = 64f;
+    static final float GRAVITY = 1500f;
+    static final float RESTITUTION = 0.32f;
+    /** A bounce is only played when the impact speed exceeds this. */
+    static final float BOUNCE_MIN = 120f;
+
+    float x;
+    float y;
+    final float restY;  // the y the coin settles at
+    float vx;           // horizontal velocity while magnetised
+    float vy;           // vertical velocity during the fall / while magnetised
+    boolean landed = false;
+
+    int state = DROPPING;
+    int animClock;      // ms accumulator for the current animation's frame advance
+    int frame;          // current frame index within the active animation
+
+    CoinPickup(float x, float y) {
+        this.x = x;
+        this.restY = y;
+        this.y = y - DROP_HEIGHT; // start a little above and drop in
+        this.vy = 0f;
+    }
+}
+
+/**
  * 2D game panel that renders a top-down map (e.g. the survivor safehouse) and a
  * keyboard-driven player over it for NationZ: Retribution Protocol.
  *
@@ -1514,8 +1789,30 @@ class GamePanel extends JPanel implements Runnable {
 
     private final BufferedImage mapImage;
     private final Player player;
-    private final Enemy enemy;
+    /**
+     * All live zombies, indexed by spawn point. Each entry is the enemy currently
+     * occupying that spawn point, or {@code null} while its zombie is dead and waiting
+     * out the respawn delay. {@link #respawnTimers} runs parallel to this and counts
+     * down (ms) the pause before a fresh zombie drops in at that point; a value of
+     * {@code -1} means a live zombie currently occupies the slot. Keeping one zombie
+     * per point alive simultaneously is what makes ALL spawn points active at once.
+     */
+    private Enemy[] enemySlots = new Enemy[0];
+    private int[] respawnTimers = new int[0];
     private final KeyInput input = new KeyInput();
+
+    /**
+     * Respawn wiring: {@code enemySheet} is kept so the panel can build a fresh zombie
+     * at {@code enemySpawnX/Y} after the current one vanishes. {@code enemyRespawnMillis}
+     * counts down the brief pause before the next zombie appears. Set via {@link #setRespawnEnemy}.
+     */
+    private SpriteSheet enemySheet;
+    /** Spawn points (map px); a zombie is kept alive at every point at once. */
+    private int[][] enemySpawns = { { 376, 702 }, { 1356, 579 } };
+    private static final int ENEMY_RESPAWN_DELAY = 1200;
+
+    /** Total coins collected, shown by the HUD coin counter. */
+    private int coinsCollected = 0;
 
     private volatile boolean running = false;
     private Thread gameThread;
@@ -1555,7 +1852,129 @@ class GamePanel extends JPanel implements Runnable {
     private BufferedImage barUnder;
     private BufferedImage barFill;
     private BufferedImage barOver;
-    private static final int HEALTH_BAR_PAD = 24;
+    // Larger padding keeps the HUD well clear of the panel edge; the bar is drawn
+    // at a fraction of its native 256x40 size so it reads as a compact widget.
+    private static final int HEALTH_BAR_PAD = 40;
+    private static final float HEALTH_BAR_SCALE = 0.62f;
+
+    /**
+     * Coin pickup system: {@code coinSpin} holds the first 7 frames of
+     * CoinAsset.png (the idle spin loop), {@code coinSparkle} the last 4 frames
+     * (the pickup sparkle). Coins are spawned once the enemy fully vanishes and
+     * then live in {@code coins} until collected.
+     */
+    private final java.util.List<BufferedImage> coinSpin = new java.util.ArrayList<>();
+    private final java.util.List<BufferedImage> coinSparkle = new java.util.ArrayList<>();
+    private final java.util.List<CoinPickup> coins = new java.util.ArrayList<>();
+    /** Draw size (map px) of the 16x16 source coin tiles. */
+    private static final int COIN_DRAW_SIZE = 56;
+    /** Centre-to-centre distance within which a coin starts homing on the player. */
+    private static final float COIN_MAGNET_RANGE = 160f;
+    /** Distance within which a magnetised coin is considered collected. */
+    private static final float COIN_COLLECT_RANGE = 36f;
+    /** Magnet acceleration (map px/s^2) toward the player; ramps the closer it gets. */
+    private static final float COIN_MAGNET_ACCEL = 800f;
+    /** Speed the sparkle animation advances at (ms per frame). */
+    private static final int COIN_SPARKLE_MS = 70;
+    /** Speed the spin animation advances at (ms per frame). */
+    private static final int COIN_SPIN_MS = 90;
+
+    /** On-screen (px) size of the HUD health/coin icons and the pixel digit cell. */
+    private static final int HUD_ICON_SIZE = 26;
+    private static final int HUD_ICON_GAP = 10;
+    private static final int HUD_DIGIT_CELL = 4; // screen px per pixel-font "pixel"
+
+    /**
+     * Dialogue/chat box: appears {@link #DIALOGUE_TRIGGER_MS} after the panel loads. The
+     * top shows the contact portrait (tile 0,0 of contact_scientist_top.png = 293x250);
+     * below it, the speaker name and a wavy, animated 8-bit pixel-text line. Sample
+     * script in {@link #DIALOGUE_LINES}; click to advance. All state is on EDT + loop
+     * thread, guarded by {@code volatile}/single-writer conventions used elsewhere.
+     */
+    private BufferedImage dialoguePortrait;
+    private static final String[][] DIALOGUE_LINES = {
+            {"SURVIVOR", "..."},
+            {"SURVIVOR", "Huh, where am I?"},
+            {"???", "Here arrives our hero, the last hope of humanity."},
+            {"SURVIVOR", "Who are you?"},
+            {"???", "In time...you'll see. "},
+            {"SURVIVOR", "I don't know what you're talking about-"},
+            {"ZOMBIE", "*Roars*"},
+            {"SURVIVOR", "WHAT IS THAT??"},
+            {"???", "Your downfall, now the game begins..."},
+            {"???", "You'll figure it out."},
+    };
+    private volatile boolean dialogueTriggered = false;
+    private volatile boolean dialogueActive = false;
+    private volatile int dialogueIndex = 0;
+    private long panelUptimeMillis = 0;     // loop-thread only
+    private int dialogueLineMillis = 0;     // loop-thread only (typewriter reveal)
+    private long dialogueWaveMillis = 0;    // loop-thread only (wave phase)
+    private static final int DIALOGUE_TRIGGER_MS = 2000;  // delay before the first prompt appears
+    private static final int DIALOGUE_CELL = 3;       // screen px per pixel-font pixel
+    private static final int DIALOGUE_CHAR_MS = 26;   // ms revealed per dialogue character
+    private static final int DIALOGUE_WAVE_MS = 1100; // duration of the one-shot wave wobble
+
+    /**
+     * Intro-cinematic gating. The dialogue auto-plays (no clicking) starting
+     * {@link #DIALOGUE_TRIGGER_MS} after load. A single zombie is released
+     * {@link #INTRO_ZOMBIE_DELAY_MS} after the first prompt and the survivor portrait is
+     * hidden for the duration of that beat. Gameplay begins IMMEDIATELY after the last
+     * dialogue line ({@link #INTRO_GRACE_MS} is 0): control unlocks and the rest of the
+     * respawn wave drops in while the camera eases back out to the wide play view. All
+     * state is single-writer on the loop thread except {@code controlsEnabled}, which
+     * the input layer also reads.
+     */
+    private volatile boolean controlsEnabled = false;
+    private boolean introZombieSpawned = false;   // loop-thread only
+    private boolean waveReleased = false;         // loop-thread only
+    private int introGraceMillis = -1;            // loop-thread only (-1 = not started)
+    private static final int INTRO_ZOMBIE_DELAY_MS = 2000; // after first prompt
+    private static final int INTRO_GRACE_MS = 0;           // game starts right after the last line
+    private static final int DIALOGUE_HOLD_MS = 2400;      // linger after a line is revealed
+
+    /**
+     * Cinematic camera. The world transform is the fit-to-panel scale multiplied by
+     * {@code camZoom} and re-centred on the focus point ({@code camX}, {@code camY}
+     * in map px). During the intro the camera zooms in on the survivor, slides over
+     * to the zombie the moment it spawns, returns to the survivor when they next
+     * speak, and zooms back out to the normal fit view the instant play begins.
+     * Targets are stepped toward exponentially each frame ({@link #CAM_EASE_RATE})
+     * so every switch eases smoothly in and out instead of snapping. {@code
+     * introFocus}: 0 = wide/neutral, 1 = follow the player, 2 = hold on the intro
+     * zombie. Loop-thread writes, paint reads, hence {@code volatile}.
+     */
+    private static final double CAM_INTRO_ZOOM = 2.4;
+    private static final double CAM_EASE_RATE = 4.0; // higher = snappier moves
+    private volatile double camZoom = 1.0;
+    private volatile double camX = 0.0;
+    private volatile double camY = 0.0;
+    private int introFocus = 0;                     // loop-thread only
+
+    /**
+     * Post-intro "Wave One" title card. It fires the instant gameplay begins (the same
+     * beat the camera zooms back out): a big wavy "Wave One: The Apocalypse" banner
+     * holds for {@link #WAVE_BANNER_MS} with a decaying screen shake on the world, then
+     * cross-fades into a {@link #WAVE_COUNTDOWN_MS} countdown timer with a looping
+     * hourglass (TimeAsset.png, 15 tiles of 42x42) to its left. The banner text waves
+     * continuously; the countdown waves once and settles. Both are centred in the top
+     * portion of the screen and fade out at the end. {@code waveOverlayMillis} is
+     * loop-thread only; {@code shakeX/Y} are read by paint, hence {@code volatile}.
+     */
+    private static final int WAVE_BANNER_MS = 5000;     // banner hold
+    private static final int WAVE_SHAKE_MS = 900;       // impact-shake burst as banner hits
+    private static final int WAVE_COUNTDOWN_MS = 45000; // 45 s timer after the banner
+    private static final int WAVE_FADE_MS = 600;        // cross-fade / fade-out
+    private static final int WAVE_BANNER_CELL = 6;      // big banner text
+    private static final int WAVE_COUNT_CELL = 4;       // smaller countdown text
+    private static final int WAVE_SETTLE_MS = 1200;     // countdown one-shot wave settle
+    private static final int HOURGLASS_MS = 90;         // per-frame time of the hourglass loop
+    private static final int HOURGLASS_DRAW = 52;       // screen px size of the hourglass tile
+    private volatile boolean waveOverlayActive = false;
+    private long waveOverlayMillis = 0;                 // loop-thread only
+    private volatile int shakeX = 0;
+    private volatile int shakeY = 0;
+    private final java.util.List<BufferedImage> hourglassFrames = new java.util.ArrayList<>();
 
     public GamePanel(String mapPath, Player player) {
         this(mapPath, new Dimension(1100, 850), player, null);
@@ -1572,7 +1991,17 @@ class GamePanel extends JPanel implements Runnable {
     public GamePanel(String mapPath, Dimension displaySize, Player player, Enemy enemy) {
         this.mapImage = loadMap(mapPath);
         this.player = player;
-        this.enemy = enemy;
+        // Camera starts framed on the whole map (zoom 1, centred).
+        if (mapImage != null) {
+            camX = mapImage.getWidth() / 2.0;
+            camY = mapImage.getHeight() / 2.0;
+        }
+        // Legacy single-enemy path: wrap it in a one-slot array. The multi-spawn
+        // setup is wired through setRespawnEnemy(...) which overwrites these.
+        if (enemy != null) {
+            this.enemySlots = new Enemy[] { enemy };
+            this.respawnTimers = new int[] { -1 };
+        }
         setPreferredSize(displaySize);
         setBackground(java.awt.Color.BLACK);
 
@@ -1581,10 +2010,13 @@ class GamePanel extends JPanel implements Runnable {
         setFocusable(true);
         addKeyListener(input);
         setFocusTraversalKeysEnabled(false);
+        // Player control stays locked until the intro cinematic finishes.
+        input.setLocked(true);
         addMouseListener(new MouseAdapter() {
             @Override
             public void mousePressed(MouseEvent e) {
                 requestFocusInWindow();
+                // Dialogue now auto-advances on a timer, so clicking only grabs focus.
             }
         });
 
@@ -1621,6 +2053,66 @@ class GamePanel extends JPanel implements Runnable {
 
         loadHeartFrames();
         loadHealthBar();
+        loadCoinFrames();
+        loadDialoguePortrait();
+        loadHourglassFrames();
+    }
+
+    /**
+     * Loads the looping hourglass animation from TimeAsset.png (630x42 = 15 tiles of
+     * 42x42 in a single row). Best-effort: if the file is missing the countdown still
+     * shows, just without the hourglass beside it.
+     */
+    private void loadHourglassFrames() {
+        try {
+            BufferedImage strip = ImageIO.read(new File(Main.SPRITE_DIR + "/TimeAsset.png"));
+            if (strip == null) {
+                return;
+            }
+            int tile = strip.getHeight(); // square 42x42 tiles
+            int frames = strip.getWidth() / tile;
+            for (int i = 0; i < frames; i++) {
+                BufferedImage f = new BufferedImage(tile, tile, BufferedImage.TYPE_INT_ARGB);
+                Graphics2D g = f.createGraphics();
+                g.drawImage(strip, 0, 0, tile, tile,
+                        i * tile, 0, (i + 1) * tile, tile, null);
+                g.dispose();
+                hourglassFrames.add(f);
+            }
+        } catch (IOException e) {
+            System.err.println("Hourglass strip not loaded: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Loads the coin sprite sheet (assets/sprites/CoinAsset.png, 176x16 = 11 tiles of
+     * 16x16 in a single row). The first 7 tiles are the spinning-pickup loop and the
+     * last 4 are the sparkle burst played when the coin is collected. Best-effort: if
+     * the file is missing, no coins are drawn.
+     */
+    private void loadCoinFrames() {
+        try {
+            BufferedImage sheet = ImageIO.read(new File(Main.SPRITE_DIR + "/CoinAsset.png"));
+            if (sheet == null) {
+                return;
+            }
+            int tile = sheet.getHeight(); // square 16x16 tiles
+            int frames = sheet.getWidth() / tile; // 11
+            for (int i = 0; i < frames; i++) {
+                BufferedImage f = new BufferedImage(tile, tile, BufferedImage.TYPE_INT_ARGB);
+                Graphics2D g = f.createGraphics();
+                g.drawImage(sheet, 0, 0, tile, tile,
+                        i * tile, 0, (i + 1) * tile, tile, null);
+                g.dispose();
+                if (i <= 6) {
+                    coinSpin.add(f);
+                } else {
+                    coinSparkle.add(f);
+                }
+            }
+        } catch (IOException e) {
+            System.err.println("Coin sheet not loaded: " + e.getMessage());
+        }
     }
 
     /**
@@ -1681,6 +2173,72 @@ class GamePanel extends JPanel implements Runnable {
             // Flicker window finished: begin (0 -> 1) then accumulate the overlay clock.
             deathOverlayMillis = deathOverlayMillis == 0 ? 1 : deathOverlayMillis + (int) deltaMillis;
         }
+        updateDialogue(deltaMillis);
+        updateCamera(deltaMillis);
+        updateWaveOverlay(deltaMillis);
+    }
+
+    /**
+     * Eases the cinematic camera toward its current target every frame. Exponential
+     * approach (frame-rate independent) gives a smooth accelerate-out / settle-in move
+     * for both zoom level and focus point, so camera switches read as animated pans
+     * rather than hard cuts.
+     */
+    private void updateCamera(long deltaMillis) {
+        double targetZoom = 1.0;
+        double targetX = mapImage != null ? mapImage.getWidth() / 2.0 : 0.0;
+        double targetY = mapImage != null ? mapImage.getHeight() / 2.0 : 0.0;
+        if (introFocus == 1 && player != null) {
+            targetZoom = CAM_INTRO_ZOOM;
+            targetX = player.getX();
+            targetY = player.getY();
+        } else if (introFocus == 2) {
+            targetZoom = CAM_INTRO_ZOOM;
+            // Hold on the intro zombie's spawn point (falls back to the map centre
+            // if the multi-spawn wiring hasn't armed any points).
+            if (enemySpawns.length > 0) {
+                targetX = enemySpawns[0][0];
+                targetY = enemySpawns[0][1];
+            }
+        }
+        double k = 1.0 - Math.exp(-CAM_EASE_RATE * (deltaMillis / 1000.0));
+        camZoom += (targetZoom - camZoom) * k;
+        camX += (targetX - camX) * k;
+        camY += (targetY - camY) * k;
+    }
+
+    /**
+     * Advances the Wave One title-card clock and drives the world screen-shake. The
+     * shake is strongest the instant the camera pulls out (start of the banner) and
+     * decays over the {@link #WAVE_BANNER_MS} hold using two incommensurate sines so it
+     * reads as a violent but deterministic rattle rather than a uniform wobble. Once the
+     * banner hands off to the countdown the shake is fully settled (zero).
+     */
+    private void updateWaveOverlay(long deltaMillis) {
+        if (!waveOverlayActive) {
+            return;
+        }
+        waveOverlayMillis += deltaMillis;
+        long total = WAVE_BANNER_MS + WAVE_COUNTDOWN_MS + WAVE_FADE_MS;
+        if (waveOverlayMillis >= total) {
+            waveOverlayActive = false;
+            shakeX = 0;
+            shakeY = 0;
+            return;
+        }
+        // Impact shake: a hard jolt the instant the banner slams in, decaying over
+        // WAVE_SHAKE_MS so it reads as "the text hitting the screen" rather than a
+        // constant wobble for the whole hold.
+        if (waveOverlayMillis < WAVE_SHAKE_MS) {
+            float prog = waveOverlayMillis / (float) WAVE_SHAKE_MS;  // 0 -> 1
+            double amp = 26.0 * (1.0 - prog);                        // sharp decaying burst
+            double t = waveOverlayMillis;
+            shakeX = (int) Math.round(Math.sin(t * 0.55) * amp + Math.sin(t * 0.31) * amp * 0.5);
+            shakeY = (int) Math.round(Math.sin(t * 0.7 + 1.3) * amp * 0.7);
+        } else {
+            shakeX = 0;
+            shakeY = 0;
+        }
     }
 
     private BufferedImage loadMap(String path) {
@@ -1690,10 +2248,69 @@ class GamePanel extends JPanel implements Runnable {
                 System.err.println("Map file not found: " + file.getAbsolutePath());
                 return null;
             }
-            return ImageIO.read(file);
+            BufferedImage src = ImageIO.read(file);
+            BufferedImage out = blackenBackground(src);
+            // Burn out the baked-in text in the top-left of the safehouse art. The
+            // requested map-pixel box (x -53..569, y 2..133) is clamped to the image
+            // and painted pure black so it matches the panel background.
+            blackenRegion(out, 0, 2, 569, 133);
+            return out;
         } catch (IOException e) {
             System.err.println("Failed to load map: " + path + " (" + e.getMessage() + ")");
             return null;
+        }
+    }
+
+    /**
+     * Replaces the safehouse image's dark "light black" room background with pure
+     * black so the scene blends seamlessly into the panel's black edges. The
+     * background is the overwhelmingly dominant flat colour (approx #1b1e27), so
+     * any pixel close to it is knocked out to black while furniture/character
+     * detail (lighter or more saturated pixels) is preserved.
+     */
+    private static BufferedImage blackenBackground(BufferedImage src) {
+        int w = src.getWidth();
+        int h = src.getHeight();
+        BufferedImage out = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
+        // Dominant background colour measured from the asset: #1b1e27.
+        final int bgR = 0x1b, bgG = 0x1e, bgB = 0x27;
+        // Squared-distance tolerance for "is background".
+        final int tol = 30 * 30;
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                int argb = src.getRGB(x, y);
+                int a = (argb >>> 24) & 0xFF;
+                int r = (argb >> 16) & 0xFF;
+                int g = (argb >> 8) & 0xFF;
+                int b = argb & 0xFF;
+                int dr = r - bgR, dg = g - bgG, db = b - bgB;
+                if (dr * dr + dg * dg + db * db <= tol) {
+                    out.setRGB(x, y, (a << 24)); // pure black, keep alpha
+                } else {
+                    out.setRGB(x, y, argb);
+                }
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Paints an opaque pure-black rectangle over the given image between two opposite
+     * corners (inclusive), clamped to the image bounds. Used to erase baked-in text
+     * from the safehouse art that {@link #blackenBackground} can't remove because the
+     * glyphs are a distinct colour rather than the room's background tone.
+     */
+    private static void blackenRegion(BufferedImage img, int x0, int y0, int x1, int y1) {
+        int w = img.getWidth();
+        int h = img.getHeight();
+        int left = Math.max(0, Math.min(x0, x1));
+        int right = Math.min(w - 1, Math.max(x0, x1));
+        int top = Math.max(0, Math.min(y0, y1));
+        int bottom = Math.min(h - 1, Math.max(y0, y1));
+        for (int y = top; y <= bottom; y++) {
+            for (int x = left; x <= right; x++) {
+                img.setRGB(x, y, 0xFF000000); // opaque black
+            }
         }
     }
 
@@ -1721,12 +2338,30 @@ class GamePanel extends JPanel implements Runnable {
             long deltaMillis = deltaNanos / 1_000_000L;
 
             if (mapImage != null && player != null) {
+                // The player always ticks (so the idle animation breathes); control is
+                // gated inside KeyInput, which reports neutral while the intro locks it.
                 player.update(deltaMillis, input, mapImage.getWidth(), mapImage.getHeight());
-                if (enemy != null) {
-                    enemy.update(deltaMillis, player, mapImage.getWidth(), mapImage.getHeight());
+                // Zombies, coins and combat only run once the player has taken control.
+                if (controlsEnabled) {
+                    // Update every live zombie. A zombie that has fully vanished drops its
+                    // coin, frees its slot, and starts that slot's independent respawn timer.
+                    for (int i = 0; i < enemySlots.length; i++) {
+                        Enemy e = enemySlots[i];
+                        if (e == null) {
+                            continue;
+                        }
+                        e.update(deltaMillis, player, mapImage.getWidth(), mapImage.getHeight());
+                        if (e.isGone()) {
+                            coins.add(new CoinPickup(e.getX(), e.getY()));
+                            enemySlots[i] = null;
+                            respawnTimers[i] = ENEMY_RESPAWN_DELAY;
+                        }
+                    }
+                    resolveMelee();
+                    resolveBlock();
+                    updateCoins(deltaMillis);
+                    updateEnemyRespawn(deltaMillis);
                 }
-                resolveMelee();
-                resolveBlock();
                 tickOverlays(deltaMillis);
             }
             repaint();
@@ -1741,6 +2376,124 @@ class GamePanel extends JPanel implements Runnable {
                     running = false;
                 }
             }
+        }
+    }
+
+    /**
+     * Advances every live coin through its lifecycle: an 8-bit intro fall with a
+     * damped bounce, a looping spin that homes onto the player once they're within
+     * {@link #COIN_MAGNET_RANGE}, and finally the sparkle burst played when collected.
+     */
+    private void updateCoins(long deltaMillis) {
+        if (coins.isEmpty()) {
+            return;
+        }
+        float dt = deltaMillis / 1000f;
+        float px = player != null ? player.getX() : 0f;
+        float py = player != null ? player.getY() : 0f;
+        java.util.Iterator<CoinPickup> it = coins.iterator();
+        while (it.hasNext()) {
+            CoinPickup c = it.next();
+            c.animClock += (int) deltaMillis;
+
+            if (c.state == CoinPickup.SPARKLE) {
+                if (coinSparkle.isEmpty()) {
+                    it.remove();
+                    continue;
+                }
+                while (c.animClock >= COIN_SPARKLE_MS) {
+                    c.animClock -= COIN_SPARKLE_MS;
+                    c.frame++;
+                }
+                if (c.frame >= coinSparkle.size()) {
+                    it.remove(); // sparkle finished: coin is collected and gone
+                }
+                continue;
+            }
+
+            // Spin loop drives frames 0..6 for both the drop and the magnet states.
+            if (!coinSpin.isEmpty()) {
+                while (c.animClock >= COIN_SPIN_MS) {
+                    c.animClock -= COIN_SPIN_MS;
+                    c.frame = (c.frame + 1) % coinSpin.size();
+                }
+            }
+
+            if (c.state == CoinPickup.DROPPING) {
+                c.vy += CoinPickup.GRAVITY * dt;
+                c.y += c.vy * dt;
+                if (c.y >= c.restY) {
+                    c.y = c.restY;
+                    if (c.vy > CoinPickup.BOUNCE_MIN) {
+                        c.vy = -c.vy * CoinPickup.RESTITUTION;
+                    } else {
+                        c.vy = 0f;
+                        c.landed = true;
+                    }
+                }
+                if (c.landed && dist(c.x, c.y, px, py) <= COIN_MAGNET_RANGE) {
+                    c.state = CoinPickup.MAGNET;
+                }
+            } else { // MAGNET: home directly onto the player (no stored momentum,
+                     // so it can never orbit) and collect on arrival.
+                float dx = px - c.x;
+                float dy = py - c.y;
+                float d = dist(c.x, c.y, px, py);
+                if (d <= COIN_COLLECT_RANGE) {
+                    c.state = CoinPickup.SPARKLE;
+                    c.frame = 0;
+                    c.animClock = 0;
+                    coinsCollected++; // count the pickup for the HUD
+                } else if (d > 1e-3f) {
+                    // Speed ramps up the closer it gets, but the travel direction is
+                    // always re-pointed straight at the player each frame.
+                    float speed = COIN_MAGNET_ACCEL
+                            * (0.6f + 0.4f * (d / COIN_MAGNET_RANGE));
+                    c.x += (dx / d) * speed * dt;
+                    c.y += (dy / d) * speed * dt;
+                }
+            }
+        }
+    }
+
+    /** Plain Euclidean distance in map pixels. */
+    private static float dist(float ax, float ay, float bx, float by) {
+        float dx = ax - bx;
+        float dy = ay - by;
+        return (float) Math.sqrt(dx * dx + dy * dy);
+    }
+
+    /**
+     * Draws every live coin (or its sparkle burst) with nearest-neighbour scaling so
+     * the 16x16 8-bit tiles stay crisp regardless of the current map scale.
+     */
+    private void drawCoins(Graphics2D g2d) {
+        if (coins.isEmpty()) {
+            return;
+        }
+        Object prevInterp = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        int size = Math.max(1, (int) Math.round(COIN_DRAW_SIZE * scale));
+        for (CoinPickup c : coins) {
+            BufferedImage img;
+            if (c.state == CoinPickup.SPARKLE) {
+                if (coinSparkle.isEmpty()) {
+                    continue;
+                }
+                img = coinSparkle.get(Math.min(c.frame, coinSparkle.size() - 1));
+            } else {
+                if (coinSpin.isEmpty()) {
+                    continue;
+                }
+                img = coinSpin.get(c.frame % coinSpin.size());
+            }
+            int sx = offsetX + (int) Math.round(c.x * scale);
+            int sy = offsetY + (int) Math.round(c.y * scale);
+            g2d.drawImage(img, sx - size / 2, sy - size / 2, size, size, null);
+        }
+        if (prevInterp != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prevInterp);
         }
     }
 
@@ -1761,56 +2514,85 @@ class GamePanel extends JPanel implements Runnable {
      * blood). Only distance + facing are used for now; there is no health or death.
      */
     private void resolveMelee() {
-        if (enemy == null || player == null || !player.consumeAttackStart()) {
+        if (player == null || !player.consumeAttackStart()) {
             return;
         }
-        float dx = enemy.getX() - player.getX();
-        float dy = enemy.getY() - player.getY();
-        float dist = (float) Math.sqrt(dx * dx + dy * dy);
-        if (dist > MELEE_RANGE) {
-            return;
+        // A swing can connect with EVERY zombie in front of the player and within
+        // range, not just one, so a crowd of respawning zombies all take the hit.
+        for (Enemy enemy : enemySlots) {
+            if (enemy == null || enemy.isDead()) {
+                continue;
+            }
+            float dx = enemy.getX() - player.getX();
+            float dy = enemy.getY() - player.getY();
+            float dist = (float) Math.sqrt(dx * dx + dy * dy);
+            if (dist > MELEE_RANGE) {
+                continue;
+            }
+            // Require the zombie to be in front of the player's facing so a swing only
+            // hits what the player is actually pointing at.
+            if (!isInFront(dx, dy, player.getFacing())) {
+                continue;
+            }
+            enemy.takeHit(player.getX(), player.getY());
         }
-        // Require the zombie to be in front of the player's facing so a swing only
-        // hits what the player is actually pointing at (single enemy for now).
-        if (!isInFront(dx, dy, player.getFacing())) {
-            return;
-        }
-        enemy.takeHit(player.getX(), player.getY());
     }
 
     /**
-     * Handles a successful block. On the frame a zombie swing starts, if the player
-     * is holding guard and the zombie is within striking distance, the blow is
-     * deflected: the zombie stumbles backward and a reflective silver/white FX
-     * bursts at the point between them. Always consumes the zombie's attack-start
-     * latch so it fires only once per swing.
+     * Resolves the outcome of a zombie swing on the frame its blow actually LANDS
+     * (the push-forward strike frame), not when the arm starts pulling back. So the
+     * player is only hit during the forward lunge; during the wind-up they are safe.
+     * <p>
+     * Three outcomes when the strike connects in range:
+     * <ul>
+     *   <li><b>Parry</b> – guard raised within the tight {@code PARRY_WINDOW} ms:
+     *       big gold pixel-star burst, no damage, and the zombie is staggered into its
+     *       hit state (a free punish window for the player).</li>
+     *   <li><b>Block</b> – guard already held: reflective silver burst, no damage,
+     *       zombie recoils backward.</li>
+     *   <li><b>Hit</b> – no guard: the zombie bites for {@code ZOMBIE_DAMAGE}.</li>
+     * </ul>
+     * The strike latch is consumed exactly once per swing.
      */
     private void resolveBlock() {
-        if (enemy == null || player == null) {
+        if (player == null) {
             return;
         }
-        // Consume the latch every frame; only act if this was a real swing start.
-        if (!enemy.consumeAttackStart()) {
-            return;
-        }
-        if (player.isDead() || enemy.isDead()) {
-            return;
-        }
-        float dx = enemy.getX() - player.getX();
-        float dy = enemy.getY() - player.getY();
-        float dist = (float) Math.sqrt(dx * dx + dy * dy);
-        if (dist > MELEE_RANGE) {
-            return; // too far; the swing just whiffs
-        }
-        if (player.isBlocking()) {
-            // Deflect: impact roughly midway, biased toward the player's guard.
+        // Resolve every zombie whose swing lands this frame. Consume each strike latch
+        // so exactly one outcome fires per swing, then apply parry/block/hit.
+        for (Enemy enemy : enemySlots) {
+            if (enemy == null) {
+                continue;
+            }
+            // Consume the strike latch every frame; only act on the landing frame.
+            if (!enemy.consumeStrike()) {
+                continue;
+            }
+            if (player.isDead() || enemy.isDead()) {
+                continue;
+            }
+            float dx = enemy.getX() - player.getX();
+            float dy = enemy.getY() - player.getY();
+            float dist = (float) Math.sqrt(dx * dx + dy * dy);
+            if (dist > MELEE_RANGE) {
+                continue; // too far; the swing just whiffs
+            }
+            // Impact roughly midway, biased toward the player's guard.
             float impactX = player.getX() + dx * 0.6f;
             float impactY = player.getY() + dy * 0.6f;
-            player.triggerBlockFx(impactX, impactY);
-            enemy.blockedBackoff();
-        } else {
-            // Unblocked hit in range: the zombie bites for ZOMBIE_DAMAGE.
-            player.takeDamage(ZOMBIE_DAMAGE);
+            if (player.isBlocking() && player.isInParryWindow()) {
+                // Perfectly-timed parry: flashy star + stagger the zombie (no damage),
+                // shoving it backward away from the player.
+                player.triggerParryFx(impactX, impactY);
+                enemy.parryStagger(player.getX(), player.getY());
+            } else if (player.isBlocking()) {
+                // Normal block: deflect with a silver ring, push the zombie back.
+                player.triggerBlockFx(impactX, impactY);
+                enemy.blockedBackoff();
+            } else {
+                // Unblocked hit in range: the zombie bites for ZOMBIE_DAMAGE.
+                player.takeDamage(ZOMBIE_DAMAGE);
+            }
         }
     }
 
@@ -1832,8 +2614,13 @@ class GamePanel extends JPanel implements Runnable {
             return;
         }
         Graphics2D g2d = (Graphics2D) g.create();
-        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
-                RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        // While the cinematic camera is zoomed in, scale with NEAREST_NEIGHBOR so the
+        // pixel-art map and sprites stay crisp and blocky instead of blurring; when at
+        // (or near) the fit-to-panel view, keep smooth BILINEAR downscaling.
+        Object interpHint = camZoom > 1.02
+                ? RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR
+                : RenderingHints.VALUE_INTERPOLATION_BILINEAR;
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, interpHint);
         g2d.setRenderingHint(RenderingHints.KEY_RENDERING,
                 RenderingHints.VALUE_RENDER_QUALITY);
 
@@ -1842,38 +2629,56 @@ class GamePanel extends JPanel implements Runnable {
         int imgW = mapImage.getWidth();
         int imgH = mapImage.getHeight();
 
-        // Scale to fit while preserving aspect ratio, then center.
-        scale = Math.min((double) panelW / imgW, (double) panelH / imgH);
+        // Base transform: scale to fit while preserving aspect ratio. The cinematic
+        // camera multiplies that by camZoom and re-centres the view on (camX, camY),
+        // clamping the focus so a zoomed-in view never scrolls past the map edges.
+        double fitScale = Math.min((double) panelW / imgW, (double) panelH / imgH);
+        scale = fitScale * camZoom;
         int drawW = (int) Math.round(imgW * scale);
         int drawH = (int) Math.round(imgH * scale);
-        offsetX = (panelW - drawW) / 2;
-        offsetY = (panelH - drawH) / 2;
+        double viewW = panelW / scale;
+        double viewH = panelH / scale;
+        double cx = viewW < imgW
+                ? Math.max(viewW / 2, Math.min(imgW - viewW / 2, camX))
+                : imgW / 2.0;
+        double cy = viewH < imgH
+                ? Math.max(viewH / 2, Math.min(imgH - viewH / 2, camY))
+                : imgH / 2.0;
+        // The Wave One shake nudges only the world transform (not the HUD/overlays), so
+        // the scene rattles while the title card holds.
+        offsetX = (int) Math.round(panelW / 2.0 - cx * scale) + shakeX;
+        offsetY = (int) Math.round(panelH / 2.0 - cy * scale) + shakeY;
 
         g2d.drawImage(mapImage, offsetX, offsetY, drawW, drawH, null);
-        // Normally the player is drawn last (in front). But while the zombie is
-        // attacking, draw it on top so its swing is fully visible instead of being
-        // hidden behind the player's sprite.
-        if (enemy != null && enemy.isAttacking()) {
-            if (player != null) {
-                player.draw(g2d, scale, offsetX, offsetY);
-            }
-            enemy.draw(g2d, scale, offsetX, offsetY);
-        } else {
-            if (enemy != null) {
+        // Draw zombies that are NOT mid-swing first (behind the player), then the
+        // player, then any swinging zombies on top so their attack reads clearly
+        // instead of being hidden behind the survivor's sprite. With multiple live
+        // zombies, each is layered by its own attacking state.
+        for (Enemy enemy : enemySlots) {
+            if (enemy != null && !enemy.isAttacking()) {
                 enemy.draw(g2d, scale, offsetX, offsetY);
             }
-            if (player != null) {
-                player.draw(g2d, scale, offsetX, offsetY);
+        }
+        if (player != null) {
+            player.draw(g2d, scale, offsetX, offsetY);
+        }
+        for (Enemy enemy : enemySlots) {
+            if (enemy != null && enemy.isAttacking()) {
+                enemy.draw(g2d, scale, offsetX, offsetY);
             }
         }
         // Blood spray sits on top of everything so it reads as foreground gore.
-        if (enemy != null) {
-            enemy.drawBlood(g2d, scale, offsetX, offsetY);
+        for (Enemy enemy : enemySlots) {
+            if (enemy != null) {
+                enemy.drawBlood(g2d, scale, offsetX, offsetY);
+            }
         }
         // Reflective block FX draws on top so the deflection flash reads as a highlight.
         if (player != null) {
             player.drawBlockFx(g2d, scale, offsetX, offsetY);
         }
+        // Coin pickups lie on the floor: drawn over the scene, under the FX/HUD.
+        drawCoins(g2d);
 
         // Screen-space damage feedback: a red edge outline that flashes on each hit and a
         // redder vignette/tone as health drops. Drawn over the scene but under the HUD.
@@ -1889,12 +2694,113 @@ class GamePanel extends JPanel implements Runnable {
         // legible, but the vignette still tints the scene around it.
         if (player != null) {
             paintHealthBar(g2d, panelW);
+            paintHudIndicators(g2d, panelW);
         }
 
         if (showCoords) {
             paintCoordOverlay(g2d, panelW, panelH);
         }
+        // Dialogue/chat box (portrait + wavy 8-bit text) on top of the HUD.
+        paintDialogueBox(g2d, panelW, panelH);
+        // Wave One title card + countdown (drawn above everything, centred top).
+        paintWaveOverlay(g2d, panelW, panelH);
         g2d.dispose();
+    }
+
+    /**
+     * Draws the Wave One title card: first a big continuous-wave "Wave One: The
+     * Apocalypse" banner, then a cross-fade into a smaller, centred 45 s countdown with
+     * a looping hourglass immediately to its left. All text uses the same 8-bit pixel
+     * font as the dialogue. The banner waves for its whole hold; the countdown waves
+     * once on reveal then settles flat.
+     */
+    private void paintWaveOverlay(Graphics2D g2d, int panelW, int panelH) {
+        if (!waveOverlayActive) {
+            return;
+        }
+        long t = waveOverlayMillis;
+
+        // ----- Banner phase (continuous wave, centred top) -----
+        if (t < WAVE_BANNER_MS) {
+            float a = (int) Math.min(1f, t / (float) WAVE_FADE_MS)
+                    * Math.min(1f, (WAVE_BANNER_MS - t) / (float) WAVE_FADE_MS);
+            if (a > 0f) {
+                int cell = WAVE_COUNT_CELL; // same font size as the countdown timer
+                int charAdv = 6 * cell;
+                int maxW = Math.min(panelW - 40, 900);
+                java.util.List<String> lines = wrapPixelText("Wave One: The Apocalypse", maxW, charAdv);
+                int lineH = 8 * cell;
+                // Anchor the banner to map pixel (939, 233), centred on it.
+                // offsetX/Y already include shakeX/shakeY so the banner rattles with
+                // the world during the impact burst.
+                int centerX = (int) Math.round(offsetX + 939 * scale);
+                int centerY = (int) Math.round(offsetY + 233 * scale);
+                int blockTop = centerY - (lines.size() * lineH) / 2;
+                float seconds = t / 1000f;
+                float amp = cell * 1.15f; // continuous, never settles
+                java.awt.Color col = new java.awt.Color(220, 40, 40, (int) (255 * a)); // red
+                for (int li = 0; li < lines.size(); li++) {
+                    String seg = lines.get(li);
+                    int lineW = seg.length() * charAdv - cell;
+                    int lineX = centerX - lineW / 2;
+                    drawPixelTextWavy(g2d, seg, lineX, blockTop + li * lineH, cell,
+                            col, seg.length(), seconds, li, amp);
+                }
+            }
+        }
+
+        // ----- Countdown phase (45 s, one-shot wave, hourglass on the left) -----
+        long cd = t - WAVE_BANNER_MS;
+        if (cd >= 0 && cd <= WAVE_COUNTDOWN_MS + WAVE_FADE_MS) {
+            float a = Math.min(1f, cd / (float) WAVE_FADE_MS)
+                    * Math.min(1f, (WAVE_COUNTDOWN_MS + WAVE_FADE_MS - cd) / (float) WAVE_FADE_MS);
+            if (a > 0f) {
+                int cell = WAVE_COUNT_CELL;
+                int charAdv = 6 * cell;
+                int remaining = (int) Math.max(0, Math.ceil((WAVE_COUNTDOWN_MS - cd) / 1000.0));
+                String txt = Integer.toString(remaining);
+                int cdW = txt.length() * charAdv - cell;
+                int gap = 16;
+                int groupW = HOURGLASS_DRAW + gap + cdW;
+                // Same map anchor as the banner: (947, 81), top-centre of the map.
+                int centerX = (int) Math.round(offsetX + 947 * scale);
+                int centerY = (int) Math.round(offsetY + 81 * scale);
+                int startX = centerX - groupW / 2;
+
+                // One-shot wave: full at reveal, damps to flat over WAVE_SETTLE_MS.
+                float settle = Math.min(1f, cd / (float) WAVE_SETTLE_MS);
+                float amp = cell * (1f - settle);
+                float seconds = cd / 1000f;
+                java.awt.Color col = new java.awt.Color(255, 255, 255, (int) (255 * a)); // white
+                int glyphH = 7 * cell;
+                int textTop = centerY - glyphH / 2;
+                drawPixelTextWavy(g2d, txt, startX + HOURGLASS_DRAW + gap, textTop, cell,
+                        col, txt.length(), seconds, 0, amp);
+
+                // Looping hourglass immediately to the left, vertically centred.
+                if (!hourglassFrames.isEmpty()) {
+                    Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+                    g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                            RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+                    int frame = (int) ((cd / HOURGLASS_MS) % hourglassFrames.size());
+                    int hgX = startX;
+                    int hgY = centerY - HOURGLASS_DRAW / 2;
+                    // Apply the same fade to the sprite via a translucent copy.
+                    if (a >= 0.999f) {
+                        g2d.drawImage(hourglassFrames.get(frame), hgX, hgY,
+                                HOURGLASS_DRAW, HOURGLASS_DRAW, null);
+                    } else {
+                        java.awt.image.RescaleOp op = new java.awt.image.RescaleOp(
+                                new float[] { 1f, 1f, 1f, a }, new float[] { 0f, 0f, 0f, 0f }, null);
+                        g2d.drawImage(op.filter(hourglassFrames.get(frame), null),
+                                hgX, hgY, HOURGLASS_DRAW, HOURGLASS_DRAW, null);
+                    }
+                    if (prev != null) {
+                        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
+                    }
+                }
+            }
+        }
     }
 
     /**
@@ -1908,11 +2814,17 @@ class GamePanel extends JPanel implements Runnable {
         if (barUnder == null || barFill == null || barOver == null) {
             return;
         }
-        // The fill (240x24) is inset 8px inside the 256x40 frame on every side.
-        final int inset = (barUnder.getWidth() - barFill.getWidth()) / 2;
-        final int insetY = (barUnder.getHeight() - barFill.getHeight()) / 2;
+        // Scale the native 256x40 / 240x24 assets down to a compact widget.
+        final float s = HEALTH_BAR_SCALE;
+        final int trackW = Math.round(barUnder.getWidth() * s);
+        final int trackH = Math.round(barUnder.getHeight() * s);
+        // The fill sits inset inside the frame; scale that inset too.
+        final int inset = Math.round(((barUnder.getWidth() - barFill.getWidth()) / 2f) * s);
+        final int insetY = Math.round(((barUnder.getHeight() - barFill.getHeight()) / 2f) * s);
+        final int fillH = Math.round(barFill.getHeight() * s);
+        final int fillFullW = Math.round(barFill.getWidth() * s);
 
-        int barX = panelW - HEALTH_BAR_PAD - barUnder.getWidth();
+        int barX = panelW - HEALTH_BAR_PAD - trackW;
         int barY = HEALTH_BAR_PAD;
         if (barX < HEALTH_BAR_PAD) {
             barX = HEALTH_BAR_PAD; // panel too narrow: pin to the left padding instead
@@ -1922,24 +2834,499 @@ class GamePanel extends JPanel implements Runnable {
         g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
                 RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
 
-        // Empty track.
-        g2d.drawImage(barUnder, barX, barY, null);
+        // Empty track: solid black so the background matches the dark frame edges.
+        java.awt.Color prevBg = g2d.getColor();
+        g2d.setColor(java.awt.Color.BLACK);
+        g2d.fillRect(barX, barY, trackW, trackH);
+        g2d.setColor(prevBg);
 
         // Red fill, clipped on the right to the health ratio (0..1).
         float ratio = Math.max(0f, Math.min(1f, player.getHealthRatio()));
-        int fillW = Math.round(barFill.getWidth() * ratio);
+        int fillW = Math.round(fillFullW * ratio);
         if (fillW > 0) {
             java.awt.Shape oldClip = g2d.getClip();
-            g2d.clip(new java.awt.Rectangle(barX + inset, barY + insetY, fillW, barFill.getHeight()));
-            g2d.drawImage(barFill, barX + inset, barY + insetY, null);
+            g2d.clip(new java.awt.Rectangle(barX + inset, barY + insetY, fillW, fillH));
+            g2d.drawImage(barFill, barX + inset, barY + insetY, fillFullW, fillH, null);
             g2d.setClip(oldClip);
         }
 
         // Frame on top.
-        g2d.drawImage(barOver, barX, barY, null);
+        g2d.drawImage(barOver, barX, barY, trackW, trackH, null);
 
         if (prevInterp != null) {
             g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prevInterp);
+        }
+    }
+
+    /**
+     * Enables multi-spawn zombie waves: keeps a LIVE zombie at EVERY spawn point at once.
+     * Builds one slot per entry of {@code spawns} (each an int[]{x,y} in map px) and
+     * immediately fills all of them, so the whole set of points is occupied from the
+     * start. When a zombie dies its slot empties and, after {@link #ENEMY_RESPAWN_DELAY}
+     * ms, a fresh zombie drops back in at that SAME point - so every point stays active
+     * independently rather than a single zombie cycling between them.
+     */
+    public void setRespawnEnemy(SpriteSheet sheet, int[][] spawns) {
+        this.enemySheet = sheet;
+        if (spawns == null || spawns.length == 0) {
+            return;
+        }
+        this.enemySpawns = spawns;
+        this.enemySlots = new Enemy[spawns.length];
+        this.respawnTimers = new int[spawns.length];
+        // Deferred by design: the intro cinematic populates these. One zombie is dropped
+        // in on the ZOMBIE line (spawnIntroZombie) and the rest of the wave releases when
+        // the player takes control (releaseEnemyWave). Slots start empty (-2 = armed, empty).
+        for (int i = 0; i < spawns.length; i++) {
+            respawnTimers[i] = -2;
+        }
+    }
+
+    /**
+     * Advances each empty slot's independent respawn countdown. When a slot's timer
+     * elapses, a fresh zombie is dropped in at that slot's OWN spawn point, so every
+     * point re-arms on its own schedule (no shared/alternating timer).
+     */
+    private void updateEnemyRespawn(long deltaMillis) {
+        if (enemySheet == null) {
+            return;
+        }
+        for (int i = 0; i < enemySlots.length; i++) {
+            if (enemySlots[i] != null) {
+                continue; // live zombie here
+            }
+            respawnTimers[i] -= (int) deltaMillis;
+            if (respawnTimers[i] <= 0) {
+                int[] s = enemySpawns[i];
+                enemySlots[i] = new Enemy(enemySheet, s[0], s[1]);
+                respawnTimers[i] = -1;
+            }
+        }
+    }
+
+    /**
+     * Draws the small HUD indicators immediately to the LEFT of the health bar: a heart
+     * icon (first frame of the breaking-heart strip), then a coin icon (first spin frame)
+     * followed by an 8-bit pixel count of coins collected. Laid out right-to-left so the
+     * bar stays anchored at the top-right while the indicators grow toward the centre.
+     */
+    private void paintHudIndicators(Graphics2D g2d, int panelW) {
+        final int barY = HEALTH_BAR_PAD;
+        int barLeftX;
+        int barCenterY;
+        if (barUnder != null) {
+            int trackW = Math.round(barUnder.getWidth() * HEALTH_BAR_SCALE);
+            int trackH = Math.round(barUnder.getHeight() * HEALTH_BAR_SCALE);
+            barLeftX = panelW - HEALTH_BAR_PAD - trackW;
+            barCenterY = barY + trackH / 2;
+        } else {
+            barLeftX = panelW - HEALTH_BAR_PAD;
+            barCenterY = barY + HUD_ICON_SIZE / 2;
+        }
+        int iconY = barCenterY - HUD_ICON_SIZE / 2;
+
+        final String count = Integer.toString(coinsCollected);
+        final int digitW = 3 * HUD_DIGIT_CELL;
+        final int digitGap = HUD_DIGIT_CELL;
+        final int numberW = count.length() * digitW + Math.max(0, count.length() - 1) * digitGap;
+
+        // Right-to-left: heart (nearest the bar), then the coin number, then the coin icon.
+        int heartX = barLeftX - HUD_ICON_GAP - HUD_ICON_SIZE;
+        int numX = heartX - HUD_ICON_GAP - numberW;
+        int coinX = numX - HUD_ICON_GAP - HUD_ICON_SIZE;
+
+        Object prevInterp = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+
+        if (!heartFrames.isEmpty()) {
+            g2d.drawImage(heartFrames.get(0), heartX, iconY,
+                    HUD_ICON_SIZE, HUD_ICON_SIZE, null);
+        }
+        if (!coinSpin.isEmpty()) {
+            g2d.drawImage(coinSpin.get(0), coinX, iconY,
+                    HUD_ICON_SIZE, HUD_ICON_SIZE, null);
+        }
+        drawPixelDigits(g2d, count, numX, barCenterY - (5 * HUD_DIGIT_CELL) / 2,
+                new java.awt.Color(255, 226, 120)); // gold, matches the coin
+
+        if (prevInterp != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prevInterp);
+        }
+    }
+
+    /**
+     * 3x5 pixel-art digit bitmaps; each row is the low 3 bits (left-to-right). Used to
+     * render the coin counter as crisp 8-bit text at integer {@link #HUD_DIGIT_CELL} scale.
+     */
+    private static final int[][] PIXEL_DIGITS = {
+            {0b111, 0b101, 0b101, 0b101, 0b111}, // 0
+            {0b010, 0b110, 0b010, 0b010, 0b111}, // 1
+            {0b111, 0b001, 0b111, 0b100, 0b111}, // 2
+            {0b111, 0b001, 0b111, 0b001, 0b111}, // 3
+            {0b101, 0b101, 0b111, 0b001, 0b001}, // 4
+            {0b111, 0b100, 0b111, 0b001, 0b111}, // 5
+            {0b111, 0b100, 0b111, 0b101, 0b111}, // 6
+            {0b111, 0b001, 0b001, 0b001, 0b001}, // 7
+            {0b111, 0b101, 0b111, 0b101, 0b111}, // 8
+            {0b111, 0b101, 0b111, 0b001, 0b111}, // 9
+    };
+
+    /** Renders a run of digit characters as scaled 8-bit block text at (x, top). */
+    private void drawPixelDigits(Graphics2D g2d, String s, int x, int top, java.awt.Color color) {
+        java.awt.Color prev = g2d.getColor();
+        g2d.setColor(color);
+        int cell = HUD_DIGIT_CELL;
+        int pen = x;
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            if (ch < '0' || ch > '9') {
+                pen += cell * 4; // blank advance for non-digits
+                continue;
+            }
+            int[] rows = PIXEL_DIGITS[ch - '0'];
+            for (int r = 0; r < rows.length; r++) {
+                int bits = rows[r];
+                for (int c = 0; c < 3; c++) {
+                    if (((bits >> (2 - c)) & 1) == 1) {
+                        g2d.fillRect(pen + c * cell, top + r * cell, cell, cell);
+                    }
+                }
+            }
+            pen += cell * 3 + cell; // digit width + one-cell spacing
+        }
+        g2d.setColor(prev);
+    }
+
+    // ------------------------------------------------------------------ //
+    // Dialogue / chat box (5x7 8-bit pixel font + contact portrait)       //
+    // ------------------------------------------------------------------ //
+
+    /**
+     * Loads the dialogue portrait: the survivor's own upper-body sprite (tile 0,0 of
+     * scientist_top.png), the same transparent top layer drawn on the on-screen character.
+     */
+    private void loadDialoguePortrait() {
+        try {
+            BufferedImage sheet = ImageIO.read(new File(Main.SPRITE_DIR + "/scientist_top.png"));
+            if (sheet == null) {
+                return;
+            }
+            int tileW = 48;
+            int tileH = 48;
+            dialoguePortrait = sheet.getSubimage(0, 0, Math.min(tileW, sheet.getWidth()),
+                    Math.min(tileH, sheet.getHeight()));
+        } catch (IOException e) {
+            System.err.println("Dialogue portrait not loaded: " + e.getMessage());
+        }
+    }
+
+    /** Click-to-advance: opens the box after the intro delay and steps through lines. */
+    public void advanceDialogue() {
+        if (dialogueTriggered && !dialogueActive) {
+            dialogueActive = true;
+            dialogueIndex = 0;
+            dialogueLineMillis = 0;
+        } else if (dialogueActive) {
+            dialogueIndex++;
+            dialogueLineMillis = 0;
+            if (dialogueIndex >= DIALOGUE_LINES.length) {
+                dialogueActive = false;
+            }
+        }
+    }
+
+    /**
+     * Drives the intro cinematic on the loop thread: starts the auto-advancing dialogue
+     * after {@link #DIALOGUE_TRIGGER_MS}, spawns a single zombie when the ZOMBIE line has
+     * been on screen for {@link #INTRO_ZOMBIE_DELAY_MS}, and unlocks player control (and
+     * releases the full respawn wave) the moment the last line finishes, so the game
+     * begins immediately after the dialogue. Also steers the cinematic camera: it holds
+     * on the survivor while they (or {@code ???}) speak and slides over to the zombie
+     * once that one spawns.
+     */
+    private void updateDialogue(long deltaMillis) {
+        panelUptimeMillis += deltaMillis;
+        dialogueWaveMillis += deltaMillis;
+        if (!dialogueTriggered && panelUptimeMillis >= DIALOGUE_TRIGGER_MS) {
+            dialogueTriggered = true;
+            dialogueActive = true;
+            dialogueIndex = 0;
+            dialogueLineMillis = 0;
+        }
+        if (dialogueActive) {
+            dialogueLineMillis += (int) deltaMillis;
+            String speaker = DIALOGUE_LINES[dialogueIndex][0];
+            String line = DIALOGUE_LINES[dialogueIndex][1];
+
+            // Release one zombie a short beat into the ZOMBIE line (needs the sheet).
+            if (!introZombieSpawned && speaker.equals("ZOMBIE")
+                    && dialogueLineMillis >= INTRO_ZOMBIE_DELAY_MS && enemySheet != null) {
+                spawnIntroZombie();
+            }
+
+            // Cinematic focus: pan to the zombie for its beat (only once it actually
+            // exists), otherwise stay zoomed in on the survivor.
+            introFocus = (speaker.equals("ZOMBIE") && introZombieSpawned) ? 2 : 1;
+
+            // Hold each line until fully revealed + a beat; the ZOMBIE line lingers long
+            // enough for its delayed spawn and camera pan to play out before advancing.
+            int threshold = line.length() * DIALOGUE_CHAR_MS + DIALOGUE_HOLD_MS;
+            if (speaker.equals("ZOMBIE")) {
+                threshold = Math.max(threshold, INTRO_ZOMBIE_DELAY_MS + 1800);
+            }
+            if (dialogueLineMillis >= threshold) {
+                dialogueIndex++;
+                dialogueLineMillis = 0;
+                if (dialogueIndex >= DIALOGUE_LINES.length) {
+                    dialogueActive = false;
+                    introGraceMillis = INTRO_GRACE_MS; // 0 = start play right now
+                }
+            }
+        } else if (!controlsEnabled && dialogueTriggered && introGraceMillis >= 0) {
+            introGraceMillis -= (int) deltaMillis;
+            if (introGraceMillis <= 0) {
+                controlsEnabled = true;
+                input.setLocked(false);
+                releaseEnemyWave();
+                introFocus = 0; // zoom back out to the normal wide play view
+                // Fire the "Wave One" title card + screen shake as the camera pulls out.
+                waveOverlayActive = true;
+                waveOverlayMillis = 0;
+            }
+        }
+    }
+
+    /** Drops a single zombie at the first spawn point for the intro beat. */
+    private void spawnIntroZombie() {
+        if (enemySlots.length > 0 && enemySlots[0] == null) {
+            enemySlots[0] = new Enemy(enemySheet, enemySpawns[0][0], enemySpawns[0][1]);
+            respawnTimers[0] = -1;
+        }
+        introZombieSpawned = true;
+    }
+
+    /** Fills every still-empty spawn point so the full wave is active once play begins. */
+    private void releaseEnemyWave() {
+        if (enemySheet == null || waveReleased) {
+            return;
+        }
+        for (int i = 0; i < enemySlots.length; i++) {
+            if (enemySlots[i] == null) {
+                enemySlots[i] = new Enemy(enemySheet, enemySpawns[i][0], enemySpawns[i][1]);
+                respawnTimers[i] = -1;
+            }
+        }
+        waveReleased = true;
+    }
+
+    /**
+     * Draws the dialogue anchored to the bottom centre with no background box: the contact
+     * portrait (a transparent sprite) up top, the speaker name centred below it, then the
+     * line as 8-bit pixel text (typewriter reveal + a one-shot wave that settles and is done).
+     */
+    private void paintDialogueBox(Graphics2D g2d, int panelW, int panelH) {
+        if (!dialogueActive) {
+            return;
+        }
+        String speaker = DIALOGUE_LINES[dialogueIndex][0];
+        String line = DIALOGUE_LINES[dialogueIndex][1];
+
+        int cell = DIALOGUE_CELL;
+        int charAdv = 6 * cell;                 // 5-wide glyph + 1 gap
+        int boxMargin = 24;
+        int maxTextW = Math.min(panelW - 2 * boxMargin, 760);
+        int portraitH = 200;
+        int gapNameText = 18;                   // padded space between name and text
+        int gapImageName = gapNameText;         // icon→name gap matches name→text gap
+
+        java.util.List<String> wrapped = wrapPixelText(line, maxTextW, charAdv);
+        int nameH = 7 * cell;
+        int textBlockH = wrapped.size() * (8 * cell) + cell;
+        int contentH = portraitH + gapImageName + nameH + gapNameText + textBlockH;
+
+        int centerX = panelW / 2;
+        int blockTop = (panelH - boxMargin) - contentH;
+
+        // Survivor portrait, drawn in SCREEN space as the top of the dialogue block so
+        // it stays glued to the text regardless of the cinematic camera zoom/pan (the
+        // earlier world-space anchor scrolled off-screen once the camera closed in on
+        // the player). Only the survivor's lines show a portrait; ??? / ZOMBIE do not.
+        if (dialoguePortrait != null && speaker.equals("SURVIVOR")) {
+            Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                    RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+            int pw = Math.round(portraitH * (dialoguePortrait.getWidth()
+                    / (float) dialoguePortrait.getHeight()));
+            int scx = centerX;
+            int scy = blockTop + portraitH / 2;
+            g2d.drawImage(dialoguePortrait, scx - pw / 2, scy - portraitH / 2, pw, portraitH, null);
+            if (prev != null) {
+                g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
+            }
+        }
+
+        // Speaker name, centred above the text. SURVIVOR (and DR. VOSS) read blue.
+        java.awt.Color nameColor = (speaker.equals("???") || speaker.equals("SURVIVOR"))
+                ? new java.awt.Color(120, 210, 255)
+                : new java.awt.Color(150, 255, 150);
+        int nameTop = blockTop + portraitH + gapImageName;
+        int nameW = speaker.length() * charAdv - cell;
+        drawPixelText(g2d, speaker, centerX - nameW / 2, nameTop,
+                cell, nameColor, 0, false, 0, 0);
+
+        // Dialogue text: the characters wave (slowly) while the line is being typed, then
+        // the wave damps out over {@link #DIALOGUE_WAVE_MS} once the reveal is complete.
+        int revealed = dialogueLineMillis / DIALOGUE_CHAR_MS;
+        int textTop = nameTop + nameH + gapNameText;
+        int revealDurMs = line.length() * DIALOGUE_CHAR_MS;
+        int waveElapsed = dialogueLineMillis - revealDurMs;
+        float amp;
+        if (waveElapsed < 0) {
+            amp = cell;                       // still typing: full wave
+        } else if (waveElapsed <= DIALOGUE_WAVE_MS) {
+            amp = cell * (1f - waveElapsed / (float) DIALOGUE_WAVE_MS);
+        } else {
+            amp = 0f;                          // settled: done
+        }
+        float seconds = dialogueLineMillis / 1000f;
+        int budget = revealed;
+        for (int li = 0; li < wrapped.size(); li++) {
+            String seg = wrapped.get(li);
+            int show = Math.max(0, Math.min(seg.length(), budget));
+            int lineTop = textTop + li * (8 * cell);
+            int lineW = seg.length() * charAdv - cell;
+            int lineX = centerX - lineW / 2;
+            drawPixelTextWavy(g2d, seg, lineX, lineTop, cell,
+                    new java.awt.Color(236, 240, 248), show, seconds, li, amp);
+            budget -= seg.length();
+            if (budget < 0) {
+                break;
+            }
+        }
+    }
+
+    /** Wraps text into lines whose pixel width fits {@code maxWidthPx}. */
+    private java.util.List<String> wrapPixelText(String text, int maxWidthPx, int charAdv) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        String[] words = text.split(" ");
+        StringBuilder cur = new StringBuilder();
+        for (String w : words) {
+            String attempt = cur.length() == 0 ? w : cur + " " + w;
+            if (attempt.length() * charAdv <= maxWidthPx || cur.length() == 0) {
+                cur.setLength(0);
+                cur.append(attempt);
+            } else {
+                out.add(cur.toString());
+                cur.setLength(0);
+                cur.append(w);
+            }
+        }
+        if (cur.length() > 0) {
+            out.add(cur.toString());
+        }
+        return out;
+    }
+
+    /**
+     * Draws {@code s} as 5x7 pixel-font block text starting at (x, top). Each visible
+     * character is offset vertically by a travelling sine whose amplitude {@code amp} (in
+     * screen px) is driven externally so the wave runs once and then settles flat; {@code
+     * maxChars} limits how many characters are drawn (typewriter reveal).
+     */
+    private void drawPixelTextWavy(Graphics2D g2d, String s, int x, int top, int cell,
+                                   java.awt.Color color, int maxChars, float seconds, int lineIdx,
+                                   float amp) {
+        int pen = x;
+        int n = Math.min(s.length(), maxChars);
+        for (int i = 0; i < n; i++) {
+            char ch = s.charAt(i);
+            if (ch != ' ') {
+                int dy = (int) Math.round(Math.sin(seconds * 2f + i * 0.5f + lineIdx * 1.0f) * amp);
+                drawGlyph(g2d, ch, pen, top + dy, cell, color);
+            }
+            pen += 6 * cell;
+        }
+    }
+
+    /** Straight (non-wavy) pixel text used for the speaker name. */
+    private void drawPixelText(Graphics2D g2d, String s, int x, int top, int cell,
+                               java.awt.Color color, int unused1, boolean unused2,
+                               int unused3, int unused4) {
+        int pen = x;
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            if (ch != ' ') {
+                drawGlyph(g2d, ch, pen, top, cell, color);
+            }
+            pen += 6 * cell;
+        }
+    }
+
+    /** Stamps a single 5x7 glyph (low 5 bits per row = pixels left-to-right). */
+    private void drawGlyph(Graphics2D g2d, char ch, int x, int top, int cell,
+                           java.awt.Color color) {
+        int[] rows = pixelFontRows(Character.toUpperCase(ch));
+        java.awt.Color prev = g2d.getColor();
+        g2d.setColor(color);
+        for (int r = 0; r < 7; r++) {
+            int bits = rows[r];
+            for (int c = 0; c < 5; c++) {
+                if (((bits >> (4 - c)) & 1) == 1) {
+                    g2d.fillRect(x + c * cell, top + r * cell, cell, cell);
+                }
+            }
+        }
+        g2d.setColor(prev);
+    }
+
+    /** Returns the 7 row-bitmaps (low 5 bits used) for a glyph; blank for unknown chars. */
+    private static int[] pixelFontRows(char ch) {
+        switch (ch) {
+            case 'A': return new int[]{14,17,17,31,17,17,17};
+            case 'B': return new int[]{30,17,17,30,17,17,30};
+            case 'C': return new int[]{14,17,16,16,16,17,14};
+            case 'D': return new int[]{28,18,17,17,17,18,28};
+            case 'E': return new int[]{31,16,16,30,16,16,31};
+            case 'F': return new int[]{31,16,16,30,16,16,16};
+            case 'G': return new int[]{14,17,16,23,17,17,15};
+            case 'H': return new int[]{17,17,17,31,17,17,17};
+            case 'I': return new int[]{31,4,4,4,4,4,31};
+            case 'J': return new int[]{7,2,2,2,2,18,12};
+            case 'K': return new int[]{17,18,20,24,20,18,17};
+            case 'L': return new int[]{16,16,16,16,16,16,31};
+            case 'M': return new int[]{17,27,21,21,17,17,17};
+            case 'N': return new int[]{17,25,21,19,17,17,17};
+            case 'O': return new int[]{14,17,17,17,17,17,14};
+            case 'P': return new int[]{30,17,17,30,16,16,16};
+            case 'Q': return new int[]{14,17,17,17,21,18,13};
+            case 'R': return new int[]{30,17,17,30,20,18,17};
+            case 'S': return new int[]{15,16,16,14,1,1,30};
+            case 'T': return new int[]{31,4,4,4,4,4,4};
+            case 'U': return new int[]{17,17,17,17,17,17,14};
+            case 'V': return new int[]{17,17,17,17,17,10,4};
+            case 'W': return new int[]{17,17,17,21,21,27,17};
+            case 'X': return new int[]{17,17,10,4,10,17,17};
+            case 'Y': return new int[]{17,17,10,4,4,4,4};
+            case 'Z': return new int[]{31,1,2,4,8,16,31};
+            case '0': return new int[]{14,17,19,21,25,17,14};
+            case '1': return new int[]{4,12,4,4,4,4,14};
+            case '2': return new int[]{14,17,1,6,8,16,31};
+            case '3': return new int[]{31,2,4,2,1,17,14};
+            case '4': return new int[]{2,6,10,18,31,2,2};
+            case '5': return new int[]{31,16,30,1,1,17,14};
+            case '6': return new int[]{6,8,16,30,17,17,14};
+            case '7': return new int[]{31,1,2,4,8,8,8};
+            case '8': return new int[]{14,17,17,14,17,17,14};
+            case '9': return new int[]{14,17,17,15,1,2,12};
+            case '.': return new int[]{0,0,0,0,0,4,4};
+            case ',': return new int[]{0,0,0,0,4,4,8};
+            case '!': return new int[]{4,4,4,4,4,0,4};
+            case '?': return new int[]{14,17,1,6,4,0,4};
+            case '\'': return new int[]{4,4,0,0,0,0,0};
+            case '-': return new int[]{0,0,0,31,0,0,0};
+            case ':': return new int[]{0,4,4,0,4,4,0};
+            default:  return new int[]{0,0,0,0,0,0,0};
         }
     }
 
