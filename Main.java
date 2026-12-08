@@ -533,9 +533,20 @@ class Player {
     private int blockHeldMillis = 0;
     private static final int PARRY_WINDOW = 260;
     private int parryMillis = 0;
-    private static final int PARRY_DURATION = 360;
+    private static final int PARRY_DURATION = 600;
     private float parryX = 0f;
     private float parryY = 0f;
+
+    /**
+     * Sprite-sheet frames for the parry burst, loaded from ParryAsset.png (a grid of
+     * tiles, read left-to-right then top-to-bottom). When present, {@link #drawBlockFx}
+     * animates this sequence over the impact point instead of the procedural pixel-star.
+     * Best-effort: if the asset fails to load, the list stays empty and the code falls
+     * back to the drawn star so the parry still has visible feedback.
+     */
+    private final java.util.List<BufferedImage> parryFrames = new java.util.ArrayList<>();
+    /** Width/height of one parry frame, used to keep the burst undistorted when drawn. */
+    private float parryAspect = 1f;
 
     /** Movement speed in map-image pixels per second. */
     private float speed = 320f;
@@ -865,23 +876,49 @@ class Player {
             int inner = (int) Math.round(radius * 0.62f / cell) * cell;
             pixelRing(g, cx, cy, inner, cell, new java.awt.Color(198, 205, 214, alpha));
         }
-        // Parry star: a chunky pixel-art 8-point star that pops outward (in discrete
-        // cell steps) at the impact point, bright gold with a white core. Only shown
-        // when a perfectly-timed block (parry) landed.
+        // Parry burst: when a perfectly-timed block (parry) lands, play the
+        // ParryAsset.png sprite strip over the impact point. If the asset isn't
+        // loaded, fall back to the procedural pixel-star so feedback is never lost.
         if (parryMillis > 0) {
             float pt = 1f - (parryMillis / (float) PARRY_DURATION); // 0 -> 1
             int pcx = offsetX + (int) Math.round(parryX * scale);
             int pcy = offsetY + (int) Math.round(parryY * scale);
             int base = (int) Math.round(spriteDrawSize * scale);
-            int pcell = Math.max(3, (int) Math.round(base * 0.06f));
-            // Fast pop-out then hold, snapped to whole-cell arm lengths for the
-            // stepped "pixel animation" feel.
-            float grow = pt < 0.35f ? (pt / 0.35f) : 1f;
-            int arm = (int) Math.round(base * (0.10f + 0.42f * grow) / pcell) * pcell;
-            int palpha = (int) Math.round(255f * (pt < 0.6f ? 1f : (1f - (pt - 0.6f) / 0.4f)));
-            pixelStar(g, pcx, pcy, arm, pcell, new java.awt.Color(255, 226, 120, palpha));
-            int core = (int) Math.round(arm * 0.55f / pcell) * pcell;
-            pixelStar(g, pcx, pcy, core, pcell, new java.awt.Color(255, 255, 255, palpha));
+            if (!parryFrames.isEmpty()) {
+                // Map the elapsed fraction onto the frame sequence so the whole
+                // animation plays over the effect, then fade out over the last fifth.
+                int fi = (int) Math.min(parryFrames.size() - 1L,
+                        (long) Math.floor(pt * parryFrames.size()));
+                BufferedImage pf = parryFrames.get(fi);
+                // Keep the tile's aspect ratio (parryAspect = tileW/tileH); scale the
+                // larger side from the player size so a wide burst isn't squashed.
+                int pW, pH;
+                if (parryAspect >= 1f) {
+                    pW = Math.max(1, Math.round(base * 1.15f));
+                    pH = Math.max(1, Math.round(pW / parryAspect));
+                } else {
+                    pH = Math.max(1, Math.round(base * 1.15f));
+                    pW = Math.max(1, Math.round(pH * parryAspect));
+                }
+                int dx = pcx - pW / 2;
+                int dy = pcy - pH / 2;
+                if (pt < 0.8f) {
+                    g.drawImage(pf, dx, dy, pW, pH, null);
+                } else {
+                    int a = (int) Math.round(255f * (1f - (pt - 0.8f) / 0.2f));
+                    drawImageAlpha(g, pf, dx, dy, pW, pH, a);
+                }
+            } else {
+                int pcell = Math.max(3, (int) Math.round(base * 0.06f));
+                // Fast pop-out then hold, snapped to whole-cell arm lengths for the
+                // stepped "pixel animation" feel.
+                float grow = pt < 0.35f ? (pt / 0.35f) : 1f;
+                int arm = (int) Math.round(base * (0.10f + 0.42f * grow) / pcell) * pcell;
+                int palpha = (int) Math.round(255f * (pt < 0.6f ? 1f : (1f - (pt - 0.6f) / 0.4f)));
+                pixelStar(g, pcx, pcy, arm, pcell, new java.awt.Color(255, 226, 120, palpha));
+                int core = (int) Math.round(arm * 0.55f / pcell) * pcell;
+                pixelStar(g, pcx, pcy, core, pcell, new java.awt.Color(255, 255, 255, palpha));
+            }
         }
         for (SparkFx s : sparks) {
             int size = Math.max(1, (int) Math.round(s.size * scale));
@@ -953,6 +990,50 @@ class Player {
      * a swing within the tight parry window. Also (re)triggers the reflective ring so a
      * parry reads as a stronger version of a normal block.
      */
+    /**
+     * Loads the parry burst sprite strip from a horizontal PNG filmstrip
+     * (ParryAsset.png, 96x16 = six 16x16 tiles in one row). Best-effort: on any
+     * error the list stays empty and {@link #drawBlockFx} falls back to the
+     * procedural pixel-star.
+     */
+    public void loadParryFrames(String path, int cols, int rows) {
+        try {
+            BufferedImage sheet = javax.imageio.ImageIO.read(new java.io.File(path));
+            if (sheet == null) {
+                return;
+            }
+            int tw = sheet.getWidth() / cols;   // tile width  (768/8 = 96)
+            int th = sheet.getHeight() / rows;  // tile height (160/2 = 80)
+            if (tw <= 0 || th <= 0) {
+                return;
+            }
+            parryAspect = tw / (float) th;
+            // Read the grid left-to-right, then top-to-bottom.
+            for (int r = 0; r < rows; r++) {
+                for (int c = 0; c < cols; c++) {
+                    BufferedImage frame = new BufferedImage(tw, th, BufferedImage.TYPE_INT_ARGB);
+                    Graphics2D g = frame.createGraphics();
+                    g.drawImage(sheet, 0, 0, tw, th,
+                            c * tw, r * th, c * tw + tw, r * th + th, null);
+                    g.dispose();
+                    parryFrames.add(frame);
+                }
+            }
+        } catch (java.io.IOException e) {
+            System.err.println("Parry sheet not loaded: " + e.getMessage());
+        }
+    }
+
+    /** Draws a scaled image at the given alpha by compositing a translucent copy. */
+    private static void drawImageAlpha(Graphics2D g, BufferedImage img, int x, int y,
+            int w, int h, int alpha) {
+        java.awt.Composite old = g.getComposite();
+        g.setComposite(java.awt.AlphaComposite.getInstance(
+                java.awt.AlphaComposite.SRC_OVER, alpha / 255f));
+        g.drawImage(img, x, y, w, h, null);
+        g.setComposite(old);
+    }
+
     public void triggerParryFx(float impactX, float impactY) {
         parryMillis = PARRY_DURATION;
         parryX = impactX;
@@ -1989,7 +2070,7 @@ class GamePanel extends JPanel implements Runnable {
     /**
      * Spawn points (map px). The time-based Wave One director
      * ({@link #updateWaveSpawns}) drops zombies into whichever of these are currently free,
-     * never exceeding {@link #WAVE_MAX_ACTIVE} alive at once. Point 0 is the intro zombie's
+     * so at most one zombie occupies each point at a time. Point 0 is the intro zombie's
      * spot.
      */
     private int[][] enemySpawns = {
@@ -2005,10 +2086,10 @@ class GamePanel extends JPanel implements Runnable {
      * beat, fresh zombies drop into random free spawn points on a fixed cadence: one every
      * {@link #WAVE_SPAWN_EVERY_MS} for the first {@link #WAVE_RUSH_AT_MS} of play, then
      * {@link #WAVE_RUSH_SPAWN_COUNT} every {@link #WAVE_RUSH_EVERY_MS} (i.e. "2 every 3
-     * seconds"). The horde is capped at {@link #WAVE_MAX_ACTIVE} alive at once so the first
-     * wave ramps up without ever overwhelming the player.
+     * seconds"). Spawning is interval-driven only: each beat fills any free spawn point,
+     * so the horde keeps building (up to one zombie per spawn point) regardless of how
+     * many are already alive, rather than waiting for kills.
      */
-    private static final int WAVE_MAX_ACTIVE = 6;
     private static final int WAVE_SPAWN_EVERY_MS = 5000;   // phase 1: 1 zombie / 5 s
     private static final int WAVE_RUSH_AT_MS = 30000;      // phase 2 kicks in after 30 s
     private static final int WAVE_RUSH_EVERY_MS = 3000;    // phase 2 cadence: every 3 s
@@ -2020,11 +2101,6 @@ class GamePanel extends JPanel implements Runnable {
     /** Rotates which free spawn point the next zombie drops into, so they spread out. */
     private int waveSpawnCursor = 0;
 
-    /** Hard ceiling on live slots, never more than the number of spawn points available. */
-    private int waveActiveCap() {
-        return Math.min(WAVE_MAX_ACTIVE, enemySpawns.length);
-    }
-
     /**
      * Parry health reward: after a successful parry finishes, a looping sparkle sprite
      * ({@code HealthAsset.png}, 288x32 = 9 tiles of 32x32) rides the survivor while their
@@ -2033,12 +2109,36 @@ class GamePanel extends JPanel implements Runnable {
      * remaining effect time (single-writer on the loop thread).
      */
     private final java.util.List<BufferedImage> healthSparkleFrames = new java.util.ArrayList<>();
+    /** Width/height of one HealthAsset tile so the heal sprite is drawn undistorted. */
+    private float healthSparkleAspect = 1f;
     private static final int HEALTH_SPARKLE_MS = 1600;
     private static final int HEALTH_SPARKLE_FRAME_MS = 80;
     private static final int HEALTH_SPARKLE_HEAL = 10;
     private static final int HEALTH_SPARKLE_DRAW = 64; // map-px draw size of the sparkle
+    /** Frame timing for the communication + respawn overlay animations. */
+    private static final int OVERLAY_FRAME_MS = 70;
+
+    /**
+     * Speech-bubble animation ({@code CommunicationAsset.png}, 8x3 grid = 24 tiles of
+     * 36x36) shown floating above the survivor's head whenever they are the one talking
+     * (the current dialogue line's speaker is {@code "SURVIVOR"}). Loops while active.
+     */
+    private final java.util.List<BufferedImage> communicationFrames = new java.util.ArrayList<>();
+    private int communicationClockMillis = 0;
+    private boolean communicationWasActive = false;
+
+    /**
+     * Reanimation burst ({@code RespawnAsset.png}, 8x2 grid = 16 tiles of 48x64) played
+     * once at the survivor's feet the instant they come back to life (the {@code ???}
+     * "welcome back" line that follows the heart minigame). {@code respawnMillis} counts
+     * the remaining one-shot playback.
+     */
+    private final java.util.List<BufferedImage> respawnFrames = new java.util.ArrayList<>();
+    private float respawnAspect = 1f;
+    private int respawnMillis = 0;
+    private static final int RESPAWN_ANIM_MS = 900;
     /** Matches Player.PARRY_DURATION: the sparkle starts after the parry star clears. */
-    private static final int PARRY_FX_DURATION = 360;
+    private static final int PARRY_FX_DURATION = 600;
     private int healthSparkleMillis = 0;
     private int healthSparklePendingMillis = 0; // wait for the parry star to finish first
     private int healthSparkleHealed = 0;        // HP already paid out this sparkle
@@ -2403,7 +2503,10 @@ class GamePanel extends JPanel implements Runnable {
         loadDialoguePortrait();
         loadHourglassFrames();
         loadHealthSparkleFrames();
+        loadCommunicationFrames();
+        loadRespawnFrames();
         loadBunnyFrames();
+        player.loadParryFrames(Main.SPRITE_DIR + "/ParryAsset.png", 8, 2);
     }
 
     /**
@@ -2446,28 +2549,69 @@ class GamePanel extends JPanel implements Runnable {
     }
 
     /**
-     * Loads the parry health-reward sparkle strip (assets/sprites/HealthAsset.png,
-     * 288x32 = 9 tiles of 32x32) that rides the survivor after a successful parry.
+     * Loads the parry health-reward animation (assets/sprites/HealthAsset.png, an 8x2
+     * grid = 16 tiles of 46x48) that rides the survivor after a successful parry.
      * Best-effort: if the file is missing the heal still applies, just without the sprite.
      */
     private void loadHealthSparkleFrames() {
+        float[] aspect = new float[1];
+        sliceGrid(Main.SPRITE_DIR + "/HealthAsset.png", 8, 2, healthSparkleFrames, aspect,
+                "Health sparkle sheet");
+        if (aspect[0] > 0f) {
+            healthSparkleAspect = aspect[0];
+        }
+    }
+
+    /**
+     * Loads the speech-bubble animation (CommunicationAsset.png, 8x3 grid = 24 tiles of
+     * 36x36) shown above the survivor's head while they talk. Best-effort.
+     */
+    private void loadCommunicationFrames() {
+        sliceGrid(Main.SPRITE_DIR + "/CommunicationAsset.png", 8, 3, communicationFrames,
+                new float[1], "Communication sheet");
+    }
+
+    /**
+     * Loads the reanimation burst (RespawnAsset.png, 8x2 grid = 16 tiles of 48x64) played
+     * once when the survivor comes back to life. Best-effort.
+     */
+    private void loadRespawnFrames() {
+        float[] aspect = new float[1];
+        sliceGrid(Main.SPRITE_DIR + "/RespawnAsset.png", 8, 2, respawnFrames, aspect,
+                "Respawn sheet");
+        if (aspect[0] > 0f) {
+            respawnAspect = aspect[0];
+        }
+    }
+
+    /**
+     * Reads a PNG sprite sheet sliced into a uniform {@code cols}x{@code rows} grid and
+     * appends the tiles (row-major: left-to-right, then top-to-bottom) to {@code out}.
+     * Writes the tile width/height ratio to {@code aspectOut[0]}. Best-effort: on any
+     * error {@code out} is left untouched so callers can fall back to no sprite.
+     */
+    private void sliceGrid(String path, int cols, int rows,
+            java.util.List<BufferedImage> out, float[] aspectOut, String label) {
         try {
-            BufferedImage strip = ImageIO.read(new File(Main.SPRITE_DIR + "/HealthAsset.png"));
-            if (strip == null) {
+            BufferedImage sheet = ImageIO.read(new File(path));
+            if (sheet == null) {
                 return;
             }
-            int tile = strip.getHeight(); // square tiles, height = width (32)
-            int count = strip.getWidth() / tile;
-            for (int i = 0; i < count; i++) {
-                BufferedImage frame = new BufferedImage(tile, tile, BufferedImage.TYPE_INT_ARGB);
-                Graphics2D g = frame.createGraphics();
-                g.drawImage(strip, 0, 0, tile, tile,
-                        i * tile, 0, (i + 1) * tile, tile, null);
-                g.dispose();
-                healthSparkleFrames.add(frame);
+            int tw = sheet.getWidth() / cols;
+            int th = sheet.getHeight() / rows;
+            if (tw <= 0 || th <= 0) {
+                return;
+            }
+            if (aspectOut != null && aspectOut.length > 0) {
+                aspectOut[0] = tw / (float) th;
+            }
+            for (int r = 0; r < rows; r++) {
+                for (int c = 0; c < cols; c++) {
+                    out.add(cropTile(sheet, c, r, tw, th));
+                }
             }
         } catch (IOException e) {
-            System.err.println("Health sparkle strip not loaded: " + e.getMessage());
+            System.err.println(label + " not loaded: " + e.getMessage());
         }
     }
 
@@ -3455,13 +3599,12 @@ class GamePanel extends JPanel implements Runnable {
 
     /**
      * Places one zombie into the next free spawn point (round-robin from
-     * {@link #waveSpawnCursor} so they spread out), if the horde is under the live cap.
+     * {@link #waveSpawnCursor} so they spread out). The director fires this on a fixed
+     * interval regardless of how many zombies are already alive, so the horde keeps
+     * building until every spawn point is occupied (only then does a beat have no free
+     * slot to drop into).
      */
     private void spawnZombie() {
-        int cap = waveActiveCap();
-        if (liveEnemyCount() >= cap) {
-            return;
-        }
         int n = enemySlots.length;
         for (int k = 0; k < n; k++) {
             int i = (waveSpawnCursor + k) % n;
