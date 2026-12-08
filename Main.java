@@ -3797,6 +3797,7 @@ class GamePanel extends JPanel implements Runnable {
 
         // Last line of the active script fades out over its final beat instead of vanishing
         // (shared by the intro and the death→reanimate dialogue, which reuse this renderer).
+        java.awt.Composite baseComposite = g2d.getComposite();
         int hold = (deathPhase != DeathPhase.NONE) ? DEATH_LINE_HOLD_MS : DIALOGUE_HOLD_MS;
         int totalLineMs = line.length() * DIALOGUE_CHAR_MS + hold;
         if (dialogueIndex == dscript.length - 1 && totalLineMs > DIALOGUE_FADE_OUT_MS) {
@@ -3894,6 +3895,7 @@ class GamePanel extends JPanel implements Runnable {
                 break;
             }
         }
+        g2d.setComposite(baseComposite);
     }
 
     /** Wraps text into lines whose pixel width fits {@code maxWidthPx}. */
