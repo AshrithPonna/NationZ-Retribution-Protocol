@@ -2048,8 +2048,13 @@ class GamePanel extends JPanel implements Runnable {
      * reads as following the breaking-heart animation.
      */
     private static final int DEATH_SETTLE_MS = 2200;
-    /** Blood level (0..1) that, once sustained, completes the reanimate minigame. */
+    /** Blood level (0..1) that, once reached, instantly completes the reanimate minigame. */
     private static final float HEART_SUCCESS_LEVEL = 0.92f;
+    /**
+     * How long the screen stays clear (red wash removed) after the heart is filled, before
+     * the survivor flickers back and the narrator's "welcome back" line plays together.
+     */
+    private static final int RETURN_GAP_MS = 1000;
 
     private volatile boolean dialogueTriggered = false;
     private volatile boolean dialogueActive = false;
@@ -3643,68 +3648,78 @@ class GamePanel extends JPanel implements Runnable {
      */
     private void updateDeathSequence(long deltaMillis) {
         deathPhaseMillis += (int) deltaMillis;
-        deathWashMillis += (int) deltaMillis;
+        // Once the heart is filled (RETURN/RESUME) the red wash is removed immediately.
+        if (deathPhase == DeathPhase.DIALOGUE || deathPhase == DeathPhase.MINIGAME) {
+            deathWashMillis += (int) deltaMillis;
+        } else {
+            deathWashMillis = 0;
+        }
         dialogueLineMillis += (int) deltaMillis;
         dialogueWaveMillis += deltaMillis;
         switch (deathPhase) {
             case DIALOGUE:
+                // The heart is on-screen and clickable during the narrator dialogue, so the
+                // meter keeps draining (and responds to clicks) the whole time.
+                drainHeart(deltaMillis);
                 autoAdvanceDeathLine(DEATH_LINES, () -> {
+                    // Dialogue finished: hand off to the dedicated minigame phase but keep
+                    // any blood the player already pumped so clicking continues seamlessly.
                     deathPhase = DeathPhase.MINIGAME;
                     deathPhaseMillis = 0;
-                    heartFill = 0f;
-                    heartHoldMillis = 0;
                 });
                 break;
             case MINIGAME:
-                // Blood drains while the player stops clicking; keep it in [0,1].
-                heartFill -= HEART_DRAIN_PER_SEC * (deltaMillis / 1000f);
-                if (heartFill < 0f) {
-                    heartFill = 0f;
-                } else if (heartFill > 1f) {
-                    heartFill = 1f;
-                }
-                // Success requires holding the meter near-full; the drain can nudge it a
-                // hair below the top between clicks, so test against a tolerance rather
-                // than exactly 1.0 (otherwise spam-clicking never registers).
+                drainHeart(deltaMillis);
+                // Fill the meter to the success level to reanimate. We test against a
+                // tolerance (not exactly 1.0) so the between-click drain never blocks it,
+                // and succeed instantly (no sustained-hold) so the player doesn't have to
+                // keep spam-clicking once the heart looks full.
                 if (heartFill >= HEART_SUCCESS_LEVEL) {
-                    heartHoldMillis += (int) deltaMillis;
-                } else {
-                    heartHoldMillis = 0;
-                }
-                if (heartHoldMillis >= HEART_SUCCESS_HOLD_MS) {
                     deathPhase = DeathPhase.RETURN;
                     deathPhaseMillis = 0;
+                    dialogueActive = false;
+                }
+                break;
+            case RETURN:
+                // Red wash already cleared above. Hold the screen clear for a beat, then
+                // bring the survivor back WITH the "welcome back" line starting together.
+                if (deathPhaseMillis >= RETURN_GAP_MS) {
+                    player.revive(REVIVE_HEALTH, RESUME_FREEZE_MS);
+                    deathOverlayMillis = 0;
+                    heartFill = 0f;
                     dialogueScript = RETURN_LINES;
                     dialogueIndex = 0;
                     dialogueLineMillis = 0;
                     dialogueActive = true;
-                }
-                break;
-            case RETURN:
-                autoAdvanceDeathLine(RETURN_LINES, () -> {
                     deathPhase = DeathPhase.RESUME;
                     deathPhaseMillis = 0;
-                    // Bring the survivor back with a flicker for the whole freeze window.
-                    player.revive(REVIVE_HEALTH, RESUME_FREEZE_MS);
-                    deathOverlayMillis = 0;
-                    heartFill = 0f;
-                });
+                }
                 break;
             case RESUME:
-                // After the flicker/freeze window, fade the wash out then resume play.
-                if (deathPhaseMillis >= RESUME_FREEZE_MS) {
-                    deathWashMillis -= (int) deltaMillis * 3;
-                    if (deathWashMillis <= 0) {
-                        deathWashMillis = 0;
-                        dialogueActive = false;
-                        deathPhase = DeathPhase.NONE;
-                        controlsEnabled = true;
-                        input.setLocked(false);
-                    }
+                // The survivor flickers while the welcome-back line types out; resume once
+                // both the dialogue and the flicker have finished.
+                if (dialogueActive) {
+                    autoAdvanceDeathLine(RETURN_LINES, null);
+                }
+                if (!dialogueActive && player.getDeathFlickerMillis() <= 0) {
+                    dialogueActive = false;
+                    deathPhase = DeathPhase.NONE;
+                    controlsEnabled = true;
+                    input.setLocked(false);
                 }
                 break;
             default:
                 break;
+        }
+    }
+
+    /** Applies one frame of heart-meter drain (and clamps to [0,1]) on the loop thread. */
+    private void drainHeart(long deltaMillis) {
+        heartFill -= HEART_DRAIN_PER_SEC * (deltaMillis / 1000f);
+        if (heartFill < 0f) {
+            heartFill = 0f;
+        } else if (heartFill > 1f) {
+            heartFill = 1f;
         }
     }
 
@@ -4142,8 +4157,10 @@ class GamePanel extends JPanel implements Runnable {
         g2d.setColor(new java.awt.Color(120, 0, 0, (int) (150f * fade)));
         g2d.fillRect(0, 0, panelW, panelH);
 
-        if (deathPhase != DeathPhase.MINIGAME) {
-            return; // dialogue / return / resume: wash only (dialogue box painted separately)
+        // The heart is on-screen (and clickable) during the narrator dialogue AND the
+        // minigame so it's visible the whole time the player is filling it.
+        if (deathPhase != DeathPhase.DIALOGUE && deathPhase != DeathPhase.MINIGAME) {
+            return; // return / resume: wash already cleared, survivor flickers back
         }
 
         if (heartFrames.isEmpty()) {
@@ -4665,7 +4682,9 @@ class GamePanel extends JPanel implements Runnable {
      */
     public void handlePlayingClick(int mx, int my) {
         java.awt.Point p = new java.awt.Point(mx, my);
-        if (deathPhase == DeathPhase.MINIGAME) {
+        // The heart is on-screen and fillable during both the narrator dialogue and the
+        // minigame, so clicks count in either phase (matching what paintDeathSequence draws).
+        if (deathPhase == DeathPhase.DIALOGUE || deathPhase == DeathPhase.MINIGAME) {
             if (heartClickRect.contains(p)) {
                 heartFill += HEART_CLICK_GAIN;
                 if (heartFill > 1f) {
