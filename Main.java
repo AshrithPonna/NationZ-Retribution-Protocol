@@ -1049,18 +1049,6 @@ class Enemy {
     private float speed = 90f; // map pixels / second; zombies shamble
 
     /**
-     * Multiplier applied to the chase {@code speed} as Wave One escalates over time.
-     * Starts at 1.0; {@link GamePanel} raises it via {@link #setSpeedScale(float)} the
-     * longer the player survives, so later zombies close in noticeably faster.
-     */
-    private float speedMul = 1f;
-
-    /** Sets the chase-speed multiplier used by {@link #update(long, Player, int, int)}. */
-    public void setSpeedScale(float mul) {
-        speedMul = Math.max(0.1f, mul);
-    }
-
-    /**
      * Centre-to-centre distance (map px) where a zombie stops and swings.
      * TEST: 100f => the zombie stops ~100px from the player centre to attack.
      */
@@ -1549,8 +1537,8 @@ class Enemy {
             }
 
             float dt = deltaMillis / 1000f;
-            x += (dx / dist) * speed * speedMul * dt;
-            y += (dy / dist) * speed * speedMul * dt;
+            x += (dx / dist) * speed * dt;
+            y += (dy / dist) * speed * dt;
 
             int half = spriteDrawSize / 2;
             x = Math.max(half, Math.min(worldWidth - half, x));
@@ -1830,37 +1818,38 @@ class GamePanel extends JPanel implements Runnable {
      * counts down the brief pause before the next zombie appears. Set via {@link #setRespawnEnemy}.
      */
     private SpriteSheet enemySheet;
-    /** Spawn points (map px); a zombie is kept alive at every point at once. */
-    private int[][] enemySpawns = { { 376, 702 }, { 1356, 579 } };
+    /**
+     * Spawn points (map px). Only the first {@link #waveSlotsActive} are live at once; the
+     * rest stay dark until Wave One escalates and turns them on. Point 0 is the intro
+     * zombie's spot and point 1 the second of the opening pair.
+     */
+    private int[][] enemySpawns = {
+            { 376, 702 }, { 1356, 579 },
+            { 250, 250 }, { 1650, 260 },
+            { 300, 1200 }, { 1620, 1240 },
+            { 960, 180 }, { 960, 1380 }
+    };
     private static final int ENEMY_RESPAWN_DELAY = 1200;
 
     /**
-     * Wave One escalation. As the player survives longer the horde gets genuinely harder:
-     * each freshly-spawned zombie chases faster ({@link #ENEMY_MAX_SPEED_MUL}) and the
-     * respawn gap between kills shrinks toward {@link #ENEMY_MIN_RESPAWN_DELAY}. The ramp
-     * is driven by {@link #waveElapsedMillis} (ms since the player took control) and is
-     * fully maxed after {@link #WAVE_DIFFICULTY_RAMP_MS}.
+     * Wave One escalation, measured in how many zombies are alive AT ONCE. The wave opens
+     * with the scripted pair; once the player has cleared them ({@link #waveKills} reaches
+     * {@link #WAVE_ESCALATE_AFTER_KILLS}), a fresh spawn point comes online every
+     * {@link #WAVE_SPAWN_INTERVAL_MS}, each one also refilling when its zombie dies — so the
+     * crowd steadily grows. It is deliberately capped at {@link #WAVE_MAX_ACTIVE} because
+     * this is only the first wave and must not overwhelm the player.
      */
-    private static final int WAVE_DIFFICULTY_RAMP_MS = 90_000;
-    private static final float ENEMY_MAX_SPEED_MUL = 2.3f;
-    private static final int ENEMY_MIN_RESPAWN_DELAY = 320;
-    /** Tracks how long the live wave (post-dialogue gameplay) has been running. */
-    private long waveElapsedMillis = 0;
+    private static final int WAVE_ESCALATE_AFTER_KILLS = 2;
+    private static final int WAVE_SPAWN_INTERVAL_MS = 13000;
+    private static final int WAVE_MAX_ACTIVE = 6;
+    /** How many spawn points are currently allowed to hold zombies. */
+    private int waveSlotsActive = 2;
+    private int waveKills = 0;
+    private int waveEscalateTimer = 0;
 
-    /** Difficulty progress for Wave One, 0..1, based on survival time. */
-    private float waveDifficulty() {
-        return Math.min(1f, waveElapsedMillis / (float) WAVE_DIFFICULTY_RAMP_MS);
-    }
-
-    /** Chase-speed multiplier for a zombie spawned at the current difficulty level. */
-    private float currentEnemySpeedMul() {
-        return 1f + (ENEMY_MAX_SPEED_MUL - 1f) * waveDifficulty();
-    }
-
-    /** Respawn gap (ms) at the current difficulty level: shrinks as the horde escalates. */
-    private int currentRespawnDelay() {
-        float d = waveDifficulty();
-        return (int) Math.round(ENEMY_RESPAWN_DELAY - (ENEMY_RESPAWN_DELAY - ENEMY_MIN_RESPAWN_DELAY) * d);
+    /** Hard ceiling on live slots, never more than the number of spawn points available. */
+    private int waveActiveCap() {
+        return Math.min(WAVE_MAX_ACTIVE, enemySpawns.length);
     }
 
     /**
@@ -2047,6 +2036,40 @@ class GamePanel extends JPanel implements Runnable {
     private volatile int shakeY = 0;
     private final java.util.List<BufferedImage> hourglassFrames = new java.util.ArrayList<>();
 
+    /**
+     * Title-screen state machine. The game boots into {@link GameState#TITLE}: an 8-bit
+     * wavy "NationZ: Retribution Protocol" logo with blood drips, a fog-shrouded Narrator
+     * bunny that walks in from the left and idles near centre, and a Play button (with
+     * Update Log + Credits side-by-side beneath it) that fade in after the logo reveals.
+     * {@link GameState#TRANSITION} black-fades out of the title and hands off to the
+     * in-game intro cinematic (camera zoom + auto dialogue). UPDATE_LOG / CREDITS are
+     * simple sub-views reached from the title. All title clocks are single-writer on the
+     * loop thread; the button rects are derived from the panel size on the EDT so paint
+     * and click handling agree.
+     */
+    enum GameState { TITLE, UPDATE_LOG, CREDITS, TRANSITION, PLAYING }
+    private volatile GameState state = GameState.TITLE;
+
+    /** Narrator bunny sprite frames: row 2 of the sheet = idle loop, row 3 = walk loop. */
+    private final java.util.List<BufferedImage> bunnyIdleFrames = new java.util.ArrayList<>();
+    private final java.util.List<BufferedImage> bunnyWalkFrames = new java.util.ArrayList<>();
+
+    /** Clock for the whole title screen; advances every frame in TITLE. Written on the
+     *  loop thread, read by paint + the click handler on the EDT, hence volatile. */
+    private volatile long titleMillis = 0;
+    /** Clock for the fade-to-black transition into gameplay (loop-writes, paint-reads). */
+    private volatile long transitionMillis = 0;
+
+    // ---- Title pacing constants (ms) ----
+    private static final int BUNNY_FADE_IN_MS = 600;   // narrator fades in
+    private static final int BUNNY_WALK_MS = 1500;     // walk from the left edge (a couple steps)
+    private static final int TITLE_REVEAL_MS = 700;    // logo typed/wave reveal window
+    private static final int BTN_PLAY_AT_MS = 1200;    // Play fades in after the logo
+    private static final int BTN_SIDE_AT_MS = 1650;    // Update+Credits fade in after Play
+    private static final int BTN_FADE_MS = 500;        // per-button fade duration
+    private static final int BUNNY_FRAME_MS = 160;     // per-frame of the idle/walk loops
+    private static final int TRANSITION_MS = 900;      // fade-to-black handoff
+
     public GamePanel(String mapPath, Player player) {
         this(mapPath, new Dimension(1100, 850), player, null);
     }
@@ -2087,7 +2110,11 @@ class GamePanel extends JPanel implements Runnable {
             @Override
             public void mousePressed(MouseEvent e) {
                 requestFocusInWindow();
-                // Dialogue now auto-advances on a timer, so clicking only grabs focus.
+                // On the title screen (and its sub-views) clicks drive the menu; in-game
+                // dialogue auto-advances on a timer so clicks there only grab focus.
+                if (state != GameState.PLAYING && state != GameState.TRANSITION) {
+                    handleTitleClick(e.getX(), e.getY());
+                }
             }
         });
 
@@ -2128,6 +2155,43 @@ class GamePanel extends JPanel implements Runnable {
         loadDialoguePortrait();
         loadHourglassFrames();
         loadHealthSparkleFrames();
+        loadBunnyFrames();
+    }
+
+    /**
+     * Loads the Narrator bunny from NarratorAsset.png (180x256 = a 5x8 grid of 36x32
+     * tiles). Per the sheet, row 2 (columns 0..4) is the whole idle animation and row 3
+     * (columns 0..4) is the whole walk animation; both are cached as frame lists for the
+     * title screen. Best-effort: if the file is missing the title still shows, just
+     * without the bunny.
+     */
+    private void loadBunnyFrames() {
+        try {
+            BufferedImage sheet = ImageIO.read(new File(Main.SPRITE_DIR + "/NarratorAsset.png"));
+            if (sheet == null) {
+                return;
+            }
+            int tileW = 36;
+            int tileH = 32;
+            int cols = Math.min(5, sheet.getWidth() / tileW);
+            for (int c = 0; c < cols; c++) {
+                bunnyIdleFrames.add(cropTile(sheet, c, 2, tileW, tileH));
+                bunnyWalkFrames.add(cropTile(sheet, c, 3, tileW, tileH));
+            }
+        } catch (IOException e) {
+            System.err.println("Narrator bunny sheet not loaded: " + e.getMessage());
+        }
+    }
+
+    /** Copies one tileWidth x tileHeight tile at (col,row) into a fresh ARGB image. */
+    private static BufferedImage cropTile(BufferedImage sheet, int col, int row,
+                                          int tileW, int tileH) {
+        BufferedImage tile = new BufferedImage(tileW, tileH, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = tile.createGraphics();
+        g.drawImage(sheet, 0, 0, tileW, tileH,
+                col * tileW, row * tileH, col * tileW + tileW, row * tileH + tileH, null);
+        g.dispose();
+        return tile;
     }
 
     /**
@@ -2435,35 +2499,45 @@ class GamePanel extends JPanel implements Runnable {
             lastTime = now;
             long deltaMillis = deltaNanos / 1_000_000L;
 
-            if (mapImage != null && player != null) {
+            // Title screen and its sub-views run their own clock; the world stays
+            // frozen until the fade-to-black handoff finishes and state becomes PLAYING.
+            if (state == GameState.TITLE || state == GameState.UPDATE_LOG
+                    || state == GameState.CREDITS) {
+                titleMillis += deltaMillis;
+            } else if (state == GameState.TRANSITION) {
+                transitionMillis += deltaMillis;
+                if (transitionMillis >= TRANSITION_MS) {
+                    startIntroCinematic();
+                }
+            }
+
+            if (state == GameState.PLAYING && mapImage != null && player != null) {
                 // The player always ticks (so the idle animation breathes); control is
                 // gated inside KeyInput, which reports neutral while the intro locks it.
                 player.update(deltaMillis, input, mapImage.getWidth(), mapImage.getHeight());
                 // Zombies, coins and combat only run once the player has taken control.
                 if (controlsEnabled) {
                     // Update every live zombie. A zombie that has fully vanished drops its
-                    // coin, frees its slot, and starts that slot's independent respawn timer.
-                    // Wave One escalates the longer the player survives (drives the
-                    // chase-speed multiplier applied to every live zombie below).
-                    waveElapsedMillis += deltaMillis;
-                    float speedMul = currentEnemySpeedMul();
+                    // coin, frees its slot, and re-arms that slot's respawn timer. Each clear
+                    // counts toward Wave One escalation (more simultaneous zombies over time).
                     for (int i = 0; i < enemySlots.length; i++) {
                         Enemy e = enemySlots[i];
                         if (e == null) {
                             continue;
                         }
-                        e.setSpeedScale(speedMul);
                         e.update(deltaMillis, player, mapImage.getWidth(), mapImage.getHeight());
                         if (e.isGone()) {
                             coins.add(new CoinPickup(e.getX(), e.getY()));
                             enemySlots[i] = null;
-                            respawnTimers[i] = currentRespawnDelay();
+                            respawnTimers[i] = ENEMY_RESPAWN_DELAY;
+                            waveKills++;
                         }
                     }
                     resolveMelee();
                     resolveBlock();
                     updateCoins(deltaMillis);
                     updateEnemyRespawn(deltaMillis);
+                    updateWaveEscalation(deltaMillis);
                     updateHealthSparkle(deltaMillis);
                 }
                 tickOverlays(deltaMillis);
@@ -2716,6 +2790,15 @@ class GamePanel extends JPanel implements Runnable {
     @Override
     protected void paintComponent(Graphics g) {
         super.paintComponent(g);
+        // Before the handoff completes we render the title screen (or one of its
+        // sub-views) full-frame instead of the world. TRANSITION keeps drawing the
+        // title with a growing black wash, so gameplay fades in from black.
+        if (state != GameState.PLAYING) {
+            Graphics2D tg = (Graphics2D) g.create();
+            paintTitleScreen(tg);
+            tg.dispose();
+            return;
+        }
         if (mapImage == null) {
             return;
         }
@@ -2982,6 +3065,10 @@ class GamePanel extends JPanel implements Runnable {
         this.enemySpawns = spawns;
         this.enemySlots = new Enemy[spawns.length];
         this.respawnTimers = new int[spawns.length];
+        // The wave reopens with just the scripted pair live; the rest escalate in later.
+        this.waveSlotsActive = Math.min(2, spawns.length);
+        this.waveKills = 0;
+        this.waveEscalateTimer = 0;
         // Deferred by design: the intro cinematic populates these. One zombie is dropped
         // in on the ZOMBIE line (spawnIntroZombie) and the rest of the wave releases when
         // the player takes control (releaseEnemyWave). Slots start empty (-2 = armed, empty).
@@ -2991,17 +3078,25 @@ class GamePanel extends JPanel implements Runnable {
     }
 
     /**
-     * Advances each empty slot's independent respawn countdown. When a slot's timer
-     * elapses, a fresh zombie is dropped in at that slot's OWN spawn point, so every
-     * point re-arms on its own schedule (no shared/alternating timer).
+     * Advances each EMPTY but currently-active slot's independent respawn countdown; when
+     * a timer elapses a fresh zombie drops in at that slot's own spawn point. Slots beyond
+     * {@link #waveSlotsActive} stay dark (-2) until Wave One escalates and turns them on.
      */
     private void updateEnemyRespawn(long deltaMillis) {
         if (enemySheet == null) {
             return;
         }
         for (int i = 0; i < enemySlots.length; i++) {
+            if (i >= waveSlotsActive) {
+                respawnTimers[i] = -2; // not opened yet by the wave
+                continue;
+            }
             if (enemySlots[i] != null) {
                 continue; // live zombie here
+            }
+            if (respawnTimers[i] == -2) {
+                // Just opened by escalation: drop one in on the next tick.
+                respawnTimers[i] = ENEMY_RESPAWN_DELAY / 2;
             }
             respawnTimers[i] -= (int) deltaMillis;
             if (respawnTimers[i] <= 0) {
@@ -3009,6 +3104,26 @@ class GamePanel extends JPanel implements Runnable {
                 enemySlots[i] = new Enemy(enemySheet, s[0], s[1]);
                 respawnTimers[i] = -1;
             }
+        }
+    }
+
+    /**
+     * Grows the horde over time. Once the player has cleared the opening pair
+     * ({@link #WAVE_ESCALATE_AFTER_KILLS} kills), one additional spawn point comes online
+     * every {@link #WAVE_SPAWN_INTERVAL_MS}, up to {@link #WAVE_MAX_ACTIVE} — so Wave One
+     * steadily gets more crowded without ever overwhelming the player.
+     */
+    private void updateWaveEscalation(long deltaMillis) {
+        if (waveSlotsActive >= waveActiveCap()) {
+            return; // already at this wave's ceiling
+        }
+        if (waveKills < WAVE_ESCALATE_AFTER_KILLS) {
+            return; // the scripted opening pair isn't cleared yet
+        }
+        waveEscalateTimer += (int) deltaMillis;
+        if (waveEscalateTimer >= WAVE_SPAWN_INTERVAL_MS) {
+            waveEscalateTimer = 0;
+            waveSlotsActive++;
         }
     }
 
@@ -3298,12 +3413,16 @@ class GamePanel extends JPanel implements Runnable {
         introZombieSpawned = true;
     }
 
-    /** Fills every still-empty spawn point so the full wave is active once play begins. */
+    /**
+     * Opens the wave once play begins: fills the still-empty slots of the current active
+     * band (the scripted opening pair) so a zombie is immediately present at each. Further
+     * spawn points are turned on later by {@link #updateWaveEscalation}.
+     */
     private void releaseEnemyWave() {
         if (enemySheet == null || waveReleased) {
             return;
         }
-        for (int i = 0; i < enemySlots.length; i++) {
+        for (int i = 0; i < waveSlotsActive && i < enemySlots.length; i++) {
             if (enemySlots[i] == null) {
                 enemySlots[i] = new Enemy(enemySheet, enemySpawns[i][0], enemySpawns[i][1]);
                 respawnTimers[i] = -1;
@@ -3719,6 +3838,410 @@ class GamePanel extends JPanel implements Runnable {
         g2d.fillRoundRect(bx, by, boxW, boxH, 8, 8);
         g2d.setColor(java.awt.Color.YELLOW);
         g2d.drawString(label, bx + pad, by + lfm.getAscent() + pad / 2);
+    }
+
+    // ======================================================================
+    // Title screen (8-bit wavy logo + blood, fog-shrouded Narrator bunny,
+    // fade-in Play / Update Log / Credits buttons, then a fade-to-black
+    // handoff that zooms the camera into the intro dialogue).
+    // ======================================================================
+
+    /** Title-screen button rectangles, recomputed each paint so click handling matches. */
+    private volatile java.awt.Rectangle playButtonRect = new java.awt.Rectangle();
+    private volatile java.awt.Rectangle updateButtonRect = new java.awt.Rectangle();
+    private volatile java.awt.Rectangle creditsButtonRect = new java.awt.Rectangle();
+    private volatile java.awt.Rectangle backButtonRect = new java.awt.Rectangle();
+
+    private static final int BTN_W = 260;
+    private static final int BTN_H = 62;
+    private static final int BTN_GAP = 18;
+
+    /** Draws the appropriate title-screen view based on the current state. */
+    private void paintTitleScreen(Graphics2D g2d) {
+        int panelW = getWidth();
+        int panelH = getHeight();
+        // Deep, near-black backdrop so the blood and fog read against it.
+        g2d.setColor(new java.awt.Color(7, 8, 14));
+        g2d.fillRect(0, 0, panelW, panelH);
+
+        switch (state) {
+            case UPDATE_LOG:
+                paintUpdateLog(g2d, panelW, panelH);
+                return;
+            case CREDITS:
+                paintCredits(g2d, panelW, panelH);
+                return;
+            case TITLE:
+            case TRANSITION:
+            default:
+                paintTitleMain(g2d, panelW, panelH);
+                // Fade-to-black wash on the way into gameplay.
+                if (state == GameState.TRANSITION) {
+                    float a = Math.min(1f, transitionMillis / (float) TRANSITION_MS);
+                    g2d.setColor(new java.awt.Color(0, 0, 0, (int) (a * 255)));
+                    g2d.fillRect(0, 0, panelW, panelH);
+                }
+                return;
+        }
+    }
+
+    /** The main menu: wavy bleeding logo, fogged Narrator bunny, fading buttons. */
+    private void paintTitleMain(Graphics2D g2d, int panelW, int panelH) {
+        paintTitleLogo(g2d, panelW, panelH);
+        paintNarratorBunny(g2d, panelW, panelH);
+        paintTitleButtons(g2d, panelW, panelH);
+    }
+
+    /**
+     * The 8-bit title. Both lines reveal with a quick typewriter pass and then keep a
+     * continuous travelling wave; red pixel "blood" drips lengthen beneath the letters
+     * and slowly reset, giving a gory animated logo.
+     */
+    private void paintTitleLogo(Graphics2D g2d, int panelW, int panelH) {
+        String[] lines = {"NATIONZ:", "RETRIBUTION PROTOCOL"};
+        int cell = panelW < 720 ? 6 : 9;
+        int charAdv = 6 * cell;
+        int totalChars = 0;
+        for (String l : lines) {
+            totalChars += l.length();
+        }
+        // Typewriter reveal mapped across all title characters.
+        int revealed = (int) Math.min(totalChars,
+                (titleMillis / (float) TITLE_REVEAL_MS) * totalChars);
+
+        int topY = (int) (panelH * 0.16);
+        int lineGap = 10 * cell;
+        float seconds = titleMillis / 1000f;
+
+        int budget = revealed;
+        for (int li = 0; li < lines.length; li++) {
+            String s = lines[li];
+            int show = Math.max(0, Math.min(s.length(), budget));
+            int lineW = s.length() * charAdv - cell;
+            int x = panelW / 2 - lineW / 2;
+            int top = topY + li * lineGap;
+
+            // Blood drips: deterministic streaks that grow then snap, under drawn chars.
+            if (state == GameState.TITLE) {
+                paintTitleBlood(g2d, s, x, top, cell, charAdv, show);
+            }
+            // Dark drop-shadow for depth, then the continuous-wave text on top.
+            drawPixelTextWavy(g2d, s, x + cell / 2, top + cell / 2, cell,
+                    new java.awt.Color(20, 0, 0), show, seconds, li, cell * 0.6f);
+            java.awt.Color hot = new java.awt.Color(210, 34, 40);
+            drawPixelTextWavy(g2d, s, x, top, cell, hot, show, seconds, li, cell * 0.6f);
+            budget -= s.length();
+        }
+
+        // Tagline fades in once the logo has settled.
+        if (titleMillis > BTN_PLAY_AT_MS) {
+            int tagCell = 3;
+            String tag = "SURVIVE. HUNT. RETRIBUTE.";
+            int tw = tag.length() * (6 * tagCell) - tagCell;
+            int ta = fadeAlpha(titleMillis - BTN_PLAY_AT_MS, BTN_FADE_MS);
+            drawPixelText(g2d, tag, panelW / 2 - tw / 2,
+                    topY + 2 * lineGap + cell, tagCell,
+                    new java.awt.Color(150, 160, 185, ta), 0, false, 0, 0);
+        }
+    }
+
+    /** Animated blood drips hanging beneath the revealed title characters. */
+    private void paintTitleBlood(Graphics2D g2d, String s, int x, int top, int cell,
+                                 int charAdv, int show) {
+        java.awt.Color prev = g2d.getColor();
+        java.awt.Color blood = new java.awt.Color(150, 8, 12);
+        for (int i = 0; i < show; i++) {
+            if (s.charAt(i) == ' ') {
+                continue;
+            }
+            // Every ~third glyph bleeds; each drip cycles over ~1.8 s, offset per column.
+            if ((i % 3) != 0) {
+                continue;
+            }
+            double phase = ((titleMillis + i * 430L) % 1800L) / 1800.0; // 0..1
+            int maxLen = 6 * cell;
+            int len = (int) Math.round(phase * maxLen);
+            int dx = x + i * charAdv + cell;   // a single column within the glyph
+            int dy = top + 7 * cell;           // start just below the glyph
+            g2d.setColor(blood);
+            g2d.fillRect(dx, dy, cell, len);
+            // A fatter droplet pooling at the drip tip.
+            g2d.fillRect(dx - cell / 2, dy + len, cell * 2, cell);
+        }
+        g2d.setColor(prev);
+    }
+
+    /**
+     * Narrator bunny: fades in, walks a couple steps from the left edge to just left of
+     * centre, then idles. A drifting band of dark fog is drawn over its head so the face
+     * stays obscured.
+     */
+    private void paintNarratorBunny(Graphics2D g2d, int panelW, int panelH) {
+        if (bunnyIdleFrames.isEmpty() && bunnyWalkFrames.isEmpty()) {
+            return;
+        }
+        Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+
+        int drawH = (int) Math.min(panelH * 0.34, 260);
+        double aspect = (double) 36 / 32;               // tile is 36x32
+        int drawW = (int) Math.round(drawH * aspect);
+        int groundY = (int) (panelH * 0.72);            // feet baseline
+
+        // Walk progress: 0 at left edge -> 1 at resting spot (just left of centre).
+        float t = Math.min(1f, (float) titleMillis / BUNNY_WALK_MS);
+        float start = -drawW;
+        float rest = panelW * 0.30f - drawW / 2f;
+        int cx = (int) Math.round(start + (rest - start) * easeOut(t));
+
+        // Pick walk frames while moving, idle frames once settled.
+        java.util.List<BufferedImage> frames = (t < 1f && !bunnyWalkFrames.isEmpty())
+                ? bunnyWalkFrames
+                : (bunnyIdleFrames.isEmpty() ? bunnyWalkFrames : bunnyIdleFrames);
+        int fi = (int) ((titleMillis / BUNNY_FRAME_MS) % Math.max(1, frames.size()));
+        BufferedImage img = frames.get(Math.min(fi, frames.size() - 1));
+
+        int bx = cx - drawW / 2;
+        int by = groundY - drawH;
+        int alpha = fadeAlpha(titleMillis, BUNNY_FADE_IN_MS);
+        if (alpha <= 0) {
+            if (prev != null) {
+                g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
+            }
+            return;
+        }
+        // Composite the bunny at its fade-in opacity via a translucent copy.
+        BufferedImage tinted = new BufferedImage(drawW, drawH, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D t2 = tinted.createGraphics();
+        t2.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        t2.setComposite(java.awt.AlphaComposite.getInstance(
+                java.awt.AlphaComposite.SRC_OVER, alpha / 255f));
+        t2.drawImage(img, 0, 0, drawW, drawH, null);
+        t2.dispose();
+        g2d.drawImage(tinted, bx, by, null);
+
+        // Fog band drifting over the upper third (the face) so it stays hidden.
+        paintBunnyFog(g2d, bx, by, drawW, drawH);
+
+        if (prev != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
+        }
+    }
+
+    /** Layered translucent dark puffs that obscure the bunny's head and slowly drift. */
+    private void paintBunnyFog(Graphics2D g2d, int bx, int by, int drawW, int drawH) {
+        int fogTop = by - (int) (drawH * 0.05);
+        int fogH = (int) (drawH * 0.42);
+        // The head sits roughly in the top ~35% of the sprite; keep the face behind fog.
+        int cx0 = bx + (int) (drawW * 0.5);
+        double tsec = titleMillis / 1000.0;
+        Object prev = g2d.getRenderingHint(RenderingHints.KEY_ANTIALIASING);
+        g2d.setRenderingHint(RenderingHints.KEY_ANTIALIASING,
+                RenderingHints.VALUE_ANTIALIAS_ON);
+        for (int i = 0; i < 5; i++) {
+            double drift = Math.sin(tsec * (0.6 + i * 0.13) + i * 1.7);
+            double rise = Math.cos(tsec * (0.5 + i * 0.1) + i) * fogH * 0.12;
+            int pw = (int) (drawW * (0.7 + i * 0.05));
+            int ph = (int) (fogH * (0.5 + i * 0.05));
+            int px = (int) (cx0 - pw / 2.0 + drift * drawW * 0.18);
+            int py = (int) (fogTop + i * (fogH * 0.07) + rise);
+            int a = 150 - i * 12;
+            g2d.setColor(new java.awt.Color(30, 33, 48, a));
+            g2d.fillOval(px, py, pw, ph);
+        }
+        // A flat dark gradient veil across the head so the face never pops through.
+        g2d.setPaint(new java.awt.GradientPaint(0, fogTop,
+                new java.awt.Color(9, 10, 16, 150), 0, fogTop + fogH,
+                new java.awt.Color(9, 10, 16, 0)));
+        g2d.fillRect(bx - 20, fogTop, drawW + 40, fogH);
+        if (prev != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_ANTIALIASING, prev);
+        }
+    }
+
+    /**
+     * Play (large, on top) then Update Log + Credits side-by-side beneath it. Each fades
+     * in on its own cue: the logo reveals, then Play, then the two secondary buttons.
+     */
+    private void paintTitleButtons(Graphics2D g2d, int panelW, int panelH) {
+        int cx = panelW / 2;
+        int clusterTop = (int) (panelH * 0.74);
+        int playY = clusterTop;
+        int rowY = playY + BTN_H + BTN_GAP;
+        int halfW = (BTN_W * 2 + BTN_GAP) / 2;
+
+        playButtonRect = new java.awt.Rectangle(cx - BTN_W / 2, playY, BTN_W, BTN_H);
+        updateButtonRect = new java.awt.Rectangle(cx - halfW, rowY, BTN_W, BTN_H);
+        creditsButtonRect = new java.awt.Rectangle(cx - halfW + BTN_W + BTN_GAP, rowY, BTN_W, BTN_H);
+
+        int playAlpha = fadeAlpha(titleMillis - BTN_PLAY_AT_MS, BTN_FADE_MS);
+        int sideAlpha = fadeAlpha(titleMillis - BTN_SIDE_AT_MS, BTN_FADE_MS);
+
+        paintPixelButton(g2d, playButtonRect, "PLAY", playAlpha, true);
+        paintPixelButton(g2d, updateButtonRect, "UPDATE LOG", sideAlpha, false);
+        paintPixelButton(g2d, creditsButtonRect, "CREDITS", sideAlpha, false);
+    }
+
+    /** Draws one chunky 8-bit-styled button at the given fade alpha (0 = invisible). */
+    private void paintPixelButton(Graphics2D g2d, java.awt.Rectangle r, String label,
+                                  int alpha, boolean primary) {
+        if (alpha <= 0) {
+            return;
+        }
+        java.awt.Color face = primary
+                ? new java.awt.Color(120, 12, 18, alpha)
+                : new java.awt.Color(26, 30, 44, alpha);
+        java.awt.Color edge = primary
+                ? new java.awt.Color(210, 40, 46, alpha)
+                : new java.awt.Color(96, 110, 140, alpha);
+        java.awt.Color text = new java.awt.Color(236, 240, 248, alpha);
+
+        g2d.setColor(face);
+        g2d.fillRect(r.x, r.y, r.width, r.height);
+        // Pixel-art border: a 1-cell-thick outlined frame.
+        int b = 4;
+        g2d.setColor(edge);
+        g2d.drawRect(r.x, r.y, r.width, r.height);
+        g2d.drawRect(r.x + b, r.y + b, r.width - 2 * b, r.height - 2 * b);
+
+        int cell = primary ? 4 : 3;
+        int charAdv = 6 * cell;
+        int tw = label.length() * charAdv - cell;
+        int tx = r.x + (r.width - tw) / 2;
+        int ty = r.y + (r.height - 7 * cell) / 2;
+        drawPixelText(g2d, label, tx, ty, cell, text, 0, false, 0, 0);
+    }
+
+    /** Update Log sub-view: a scrolling-feel change list with a Back button. */
+    private void paintUpdateLog(Graphics2D g2d, int panelW, int panelH) {
+        int cell = 4;
+        String title = "UPDATE LOG";
+        int tw = title.length() * (6 * cell) - cell;
+        drawPixelText(g2d, title, panelW / 2 - tw / 2, (int) (panelH * 0.10),
+                cell, new java.awt.Color(210, 40, 46), 0, false, 0, 0);
+
+        String[] entries = {
+            "- TITLE SCREEN WITH WAVE LOGO",
+            "- NARRATOR BUNNY WALKS IN, FOGGED",
+            "- INTRO CINEMATIC + DIALOGUE",
+            "- WAVE ONE: ZOMBIE HORDE ESCALATION",
+            "- BLOCK / PARRY COUNTER SYSTEM",
+            "- COIN MAGNET PICKUPS + HP REWARD",
+        };
+        int rowCell = 3;
+        int y = (int) (panelH * 0.22);
+        for (String e : entries) {
+            drawPixelText(g2d, e, (int) (panelW * 0.12), y, rowCell,
+                    new java.awt.Color(210, 214, 226), 0, false, 0, 0);
+            y += 11 * rowCell + 10;
+        }
+        paintBackButton(g2d, panelW, panelH);
+    }
+
+    /** Credits sub-view. */
+    private void paintCredits(Graphics2D g2d, int panelW, int panelH) {
+        int cell = 5;
+        String title = "CREDITS";
+        int tw = title.length() * (6 * cell) - cell;
+        float seconds = titleMillis / 1000f;
+        drawPixelTextWavy(g2d, title, panelW / 2 - tw / 2, (int) (panelH * 0.16),
+                cell, new java.awt.Color(210, 40, 46), title.length(), seconds, 0, cell * 0.5f);
+
+        String[] lines = {
+            "NATIONZ: RETRIBUTION PROTOCOL",
+            "A PIXEL SURVIVOR HORDE GAME",
+            "CODE + DESIGN: YOU",
+            "ART: SPRITE PACKS",
+            "THANKS FOR PLAYING",
+        };
+        int rowCell = 3;
+        int y = (int) (panelH * 0.34);
+        for (String e : lines) {
+            int ew = e.length() * (6 * rowCell) - rowCell;
+            drawPixelText(g2d, e, panelW / 2 - ew / 2, y, rowCell,
+                    new java.awt.Color(210, 214, 226), 0, false, 0, 0);
+            y += 11 * rowCell + 12;
+        }
+        paintBackButton(g2d, panelW, panelH);
+    }
+
+    /** Shared Back button for the sub-views (always fully visible). */
+    private void paintBackButton(Graphics2D g2d, int panelW, int panelH) {
+        backButtonRect = new java.awt.Rectangle(panelW / 2 - BTN_W / 2,
+                (int) (panelH * 0.82), BTN_W, BTN_H);
+        paintPixelButton(g2d, backButtonRect, "BACK", 255, false);
+    }
+
+    /**
+     * Called by the loop when the Play fade-to-black completes: primes the cinematic
+     * camera wide-on-the-map and starts the intro dialogue so the very next frames ease
+     * the view in onto the survivor as the dialogue types out.
+     */
+    private void startIntroCinematic() {
+        // Frame the survivor and let the camera ease from wide to the intro close-up.
+        if (mapImage != null) {
+            camX = mapImage.getWidth() / 2.0;
+            camY = mapImage.getHeight() / 2.0;
+        }
+        camZoom = 1.0;
+        introFocus = 0;
+        panelUptimeMillis = DIALOGUE_TRIGGER_MS; // trigger the dialogue on the next tick
+        transitionMillis = 0;
+        state = GameState.PLAYING;
+    }
+
+    /** Starts the fade-to-black handoff (loop reads TRANSITION then calls startIntroCinematic). */
+    private void beginGameTransition() {
+        transitionMillis = 0;
+        state = GameState.TRANSITION;
+    }
+
+    /** Maps a point to a title action; returns nothing but mutates state. EDT-only. */
+    public void handleTitleClick(int mx, int my) {
+        switch (state) {
+            case TITLE:
+                if (playButtonRect.contains(mx, my)
+                        && titleMillis >= BTN_PLAY_AT_MS + BTN_FADE_MS) {
+                    beginGameTransition();
+                } else if (updateButtonRect.contains(mx, my)
+                        && titleMillis >= BTN_SIDE_AT_MS + BTN_FADE_MS) {
+                    titleMillis = 0;
+                    state = GameState.UPDATE_LOG;
+                } else if (creditsButtonRect.contains(mx, my)
+                        && titleMillis >= BTN_SIDE_AT_MS + BTN_FADE_MS) {
+                    titleMillis = 0;
+                    state = GameState.CREDITS;
+                }
+                break;
+            case UPDATE_LOG:
+            case CREDITS:
+                if (backButtonRect.contains(mx, my)) {
+                    titleMillis = 0;
+                    state = GameState.TITLE;
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    /** Fade helper: alpha 0..255 across {@code durMs} once {@code elapsedMs} turns positive. */
+    private static int fadeAlpha(long elapsedMs, int durMs) {
+        if (elapsedMs <= 0) {
+            return 0;
+        }
+        if (elapsedMs >= durMs) {
+            return 255;
+        }
+        return (int) Math.round(255.0 * elapsedMs / durMs);
+    }
+
+    /** Ease-out cubic for the bunny walk-in (fast start, settle at the resting spot). */
+    private static float easeOut(float t) {
+        float inv = 1f - t;
+        return 1f - inv * inv * inv;
     }
 
     public BufferedImage getMapImage() {
