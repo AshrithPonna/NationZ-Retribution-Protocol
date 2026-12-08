@@ -3560,6 +3560,116 @@ class GamePanel extends JPanel implements Runnable {
         waveOverlayMillis = 0;
     }
 
+    /**
+     * Kicks off the death→reanimate flow once the collapse flicker has settled: locks
+     * input, resets the shared dialogue to the narrator's {@link #DEATH_LINES} and enters
+     * the {@link DeathPhase#DIALOGUE} phase.
+     */
+    private void beginDeathSequence() {
+        deathPhase = DeathPhase.DIALOGUE;
+        deathPhaseMillis = 0;
+        deathWashMillis = 0;
+        heartFill = 0f;
+        heartHoldMillis = 0;
+        deathLineElapsed = 0f;
+        dialogueScript = DEATH_LINES;
+        dialogueIndex = 0;
+        dialogueLineMillis = 0;
+        dialogueActive = true;
+        input.setLocked(true);
+    }
+
+    /**
+     * Advances the death→reanimate state machine on the loop thread. Drives the narrator
+     * dialogue ({@link DeathPhase#DIALOGUE}/{@link DeathPhase#RETURN}), the heart-fill
+     * minigame with its drain ({@link DeathPhase#MINIGAME}), and the post-reanimate
+     * freeze/flicker window ({@link DeathPhase#RESUME}) that hands control back.
+     */
+    private void updateDeathSequence(long deltaMillis) {
+        deathPhaseMillis += (int) deltaMillis;
+        deathWashMillis += (int) deltaMillis;
+        dialogueLineMillis += (int) deltaMillis;
+        dialogueWaveMillis += deltaMillis;
+        switch (deathPhase) {
+            case DIALOGUE:
+                autoAdvanceDeathLine(DEATH_LINES, () -> {
+                    deathPhase = DeathPhase.MINIGAME;
+                    deathPhaseMillis = 0;
+                    heartFill = 0f;
+                    heartHoldMillis = 0;
+                });
+                break;
+            case MINIGAME:
+                // Blood drains while the player stops clicking; keep it in [0,1].
+                heartFill -= HEART_DRAIN_PER_SEC * (deltaMillis / 1000f);
+                if (heartFill < 0f) {
+                    heartFill = 0f;
+                } else if (heartFill > 1f) {
+                    heartFill = 1f;
+                }
+                if (heartFill >= 0.999f) {
+                    heartHoldMillis += (int) deltaMillis;
+                } else {
+                    heartHoldMillis = 0;
+                }
+                if (heartHoldMillis >= HEART_SUCCESS_HOLD_MS) {
+                    deathPhase = DeathPhase.RETURN;
+                    deathPhaseMillis = 0;
+                    dialogueScript = RETURN_LINES;
+                    dialogueIndex = 0;
+                    dialogueLineMillis = 0;
+                    dialogueActive = true;
+                }
+                break;
+            case RETURN:
+                autoAdvanceDeathLine(RETURN_LINES, () -> {
+                    deathPhase = DeathPhase.RESUME;
+                    deathPhaseMillis = 0;
+                    // Bring the survivor back with a flicker for the whole freeze window.
+                    player.revive(REVIVE_HEALTH, RESUME_FREEZE_MS);
+                    deathOverlayMillis = 0;
+                    heartFill = 0f;
+                });
+                break;
+            case RESUME:
+                // After the flicker/freeze window, fade the wash out then resume play.
+                if (deathPhaseMillis >= RESUME_FREEZE_MS) {
+                    deathWashMillis -= (int) deltaMillis * 3;
+                    if (deathWashMillis <= 0) {
+                        deathWashMillis = 0;
+                        dialogueActive = false;
+                        deathPhase = DeathPhase.NONE;
+                        controlsEnabled = true;
+                        input.setLocked(false);
+                    }
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    /**
+     * Shared typewriter + hold auto-advance for the death/reanimate narrator lines. When
+     * the current {@code script} line finishes revealing and holds, steps to the next; on
+     * the last line runs {@code onComplete}. Assumes the loop thread has already advanced
+     * {@link #dialogueLineMillis}.
+     */
+    private void autoAdvanceDeathLine(String[][] script, Runnable onComplete) {
+        String line = script[dialogueIndex][1];
+        int threshold = line.length() * DIALOGUE_CHAR_MS + DEATH_LINE_HOLD_MS;
+        if (dialogueLineMillis >= threshold) {
+            dialogueIndex++;
+            dialogueLineMillis = 0;
+            if (dialogueIndex >= script.length) {
+                dialogueActive = false;
+                if (onComplete != null) {
+                    onComplete.run();
+                }
+            }
+        }
+    }
+
     /** Drops a single zombie at the first spawn point for the intro beat. */
     private void spawnIntroZombie() {
         if (enemySlots.length > 0 && enemySlots[0] == null) {
@@ -3601,8 +3711,12 @@ class GamePanel extends JPanel implements Runnable {
         if (!dialogueActive) {
             return;
         }
-        String speaker = DIALOGUE_LINES[dialogueIndex][0];
-        String line = DIALOGUE_LINES[dialogueIndex][1];
+        String[][] dscript = dialogueScript;
+        if (dialogueIndex >= dscript.length) {
+            return;
+        }
+        String speaker = dscript[dialogueIndex][0];
+        String line = dscript[dialogueIndex][1];
 
         int cell = DIALOGUE_CELL;
         int charAdv = 6 * cell;                 // 5-wide glyph + 1 gap
