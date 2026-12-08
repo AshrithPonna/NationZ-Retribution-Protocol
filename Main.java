@@ -2715,8 +2715,8 @@ class GamePanel extends JPanel implements Runnable {
         int boxMargin = 24;
         int maxTextW = Math.min(panelW - 2 * boxMargin, 760);
         int portraitH = 200;
-        int gapImageName = 26;                  // padded space between image and name
         int gapNameText = 18;                   // padded space between name and text
+        int gapImageName = gapNameText;         // icon→name gap matches name→text gap
 
         java.util.List<String> wrapped = wrapPixelText(line, maxTextW, charAdv);
         int nameH = 7 * cell;
