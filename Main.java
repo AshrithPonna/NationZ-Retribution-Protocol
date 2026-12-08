@@ -1213,6 +1213,14 @@ class Player {
         return health / (float) MAX_HEALTH;
     }
 
+    /**
+     * On-screen sprite size in map-image pixel space (before the camera scale). Used by
+     * world-space effects (health ring) to size themselves relative to the survivor.
+     */
+    public int getSpriteSize() {
+        return spriteDrawSize;
+    }
+
     /** Centre position in map-image pixel space. */
     public float getX() {
         return x;
