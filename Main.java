@@ -340,6 +340,49 @@ class KeyInput implements KeyListener {
 }
 
 /**
+ * The walkable play area, expressed as a diamond (rotated square) whose vertices are the
+ * map-pixel coordinates the art was designed around: top (952,412), right (1707,798),
+ * bottom (943,1185) and left (181,797). Both the survivor and the zombies are kept inside
+ * this boundary so nothing wanders off the lit arena into the surrounding darkness.
+ */
+final class Arena {
+    private Arena() {
+    }
+
+    /** Midpoint of the left/right vertices. */
+    static final float CX = (181f + 1707f) / 2f;   // 944.0
+    /** Midpoint of the top/bottom vertices. */
+    static final float CY = (412f + 1185f) / 2f;   // 798.5
+    /** Horizontal half-diagonal (centre → left/right vertex). */
+    static final float A = (1707f - 181f) / 2f;    // 763.0
+    /** Vertical half-diagonal (centre → top/bottom vertex). */
+    static final float B = (1185f - 412f) / 2f;    // 386.5
+
+    /**
+     * Clamps a sprite centre so the sprite (of half-size {@code inset}) stays within the
+     * diamond. Points already inside are returned unchanged; outside points are projected
+     * radially onto the boundary of a diamond shrunk by {@code inset} on each axis.
+     */
+    static void clamp(float[] xy, float inset) {
+        float ax = A - inset;
+        float by = B - inset;
+        if (ax < 1f) {
+            ax = 1f;
+        }
+        if (by < 1f) {
+            by = 1f;
+        }
+        float dx = xy[0] - CX;
+        float dy = xy[1] - CY;
+        float s = Math.abs(dx) / ax + Math.abs(dy) / by;
+        if (s > 1f) {
+            xy[0] = CX + dx / s;
+            xy[1] = CY + dy / s;
+        }
+    }
+}
+
+/**
  * A top-down player character driven by keyboard input. The player's position
  * lives in map-image pixel space (independent of how the map is scaled onto the
  * panel), so it stays aligned with the map at any window size.
@@ -415,6 +458,9 @@ class Player {
      * silhouettes can slightly overlap at the edges while still feeling solid.
      */
     private static final float BODY_RADIUS = 36f;
+
+    /** Reused scratch point for {@link Arena} clamping (loop-thread only). */
+    private final float[] arenaPt = new float[2];
 
     private Direction facing = Direction.DOWN;
     private boolean moving = false;
@@ -656,10 +702,8 @@ class Player {
             x += mx * speed * dt;
             y += my * speed * dt;
 
-            // Keep the sprite centre inside the map bounds.
-            int half = spriteDrawSize / 2;
-            x = Math.max(half, Math.min(worldWidth - half, x));
-            y = Math.max(half, Math.min(worldHeight - half, y));
+            // Keep the sprite inside the diamond play area.
+            clampToArena();
         }
 
         Animation anim = moving ? walkAnimations.get(facing) : idleAnimations.get(facing);
@@ -1022,9 +1066,17 @@ class Player {
     public void pushApart(float dx, float dy, int worldWidth, int worldHeight) {
         x += dx;
         y += dy;
-        int half = spriteDrawSize / 2;
-        x = Math.max(half, Math.min(worldWidth - half, x));
-        y = Math.max(half, Math.min(worldHeight - half, y));
+        clampToArena();
+    }
+
+    /** Projects the player centre back inside the {@link Arena} diamond (using its
+     *  sprite half-size as an inset so the silhouette stays fully within the boundary). */
+    private void clampToArena() {
+        arenaPt[0] = x;
+        arenaPt[1] = y;
+        Arena.clamp(arenaPt, spriteDrawSize / 2f);
+        x = arenaPt[0];
+        y = arenaPt[1];
     }
 }
 
@@ -1148,6 +1200,19 @@ class Enemy {
      */
     private float knockVx = 0f;
     private float knockVy = 0f;
+
+    /** Reused scratch point for {@link Arena} clamping (loop-thread only). */
+    private final float[] arenaPt = new float[2];
+
+    /** Projects the zombie centre back inside the {@link Arena} diamond (using its
+     *  sprite half-size as an inset so the silhouette stays fully within the boundary). */
+    private void clampToArena() {
+        arenaPt[0] = x;
+        arenaPt[1] = y;
+        Arena.clamp(arenaPt, spriteDrawSize / 2f);
+        x = arenaPt[0];
+        y = arenaPt[1];
+    }
     private static final float PARRY_PUSH_SPEED = 420f;
 
     /** Maximum and current zombie health. A melee swing takes 2; the zombie starts full. */
@@ -1239,9 +1304,7 @@ class Enemy {
     public void pushApart(float dx, float dy, int worldWidth, int worldHeight) {
         x += dx;
         y += dy;
-        int half = spriteDrawSize / 2;
-        x = Math.max(half, Math.min(worldWidth - half, x));
-        y = Math.max(half, Math.min(worldHeight - half, y));
+        clampToArena();
     }
 
     /** Begins the death animation; the zombie stops chasing once dead. */
@@ -1443,9 +1506,7 @@ class Enemy {
                 knockVx = 0f;
                 knockVy = 0f;
             }
-            int half = spriteDrawSize / 2;
-            x = Math.max(half, Math.min(worldWidth - half, x));
-            y = Math.max(half, Math.min(worldHeight - half, y));
+            clampToArena();
         }
 
         if (state == State.DEATH) {
@@ -1523,9 +1584,7 @@ class Enemy {
                 float dt = deltaMillis / 1000f;
                 x -= (rdx / rdist) * backoffSpeed * dt;
                 y -= (rdy / rdist) * backoffSpeed * dt;
-                int half = spriteDrawSize / 2;
-                x = Math.max(half, Math.min(worldWidth - half, x));
-                y = Math.max(half, Math.min(worldHeight - half, y));
+                clampToArena();
             }
             (facingLeft ? walkLeft : walkRight).update(deltaMillis);
             return;
@@ -1563,9 +1622,7 @@ class Enemy {
             x += (dx / dist) * speed * dt;
             y += (dy / dist) * speed * dt;
 
-            int half = spriteDrawSize / 2;
-            x = Math.max(half, Math.min(worldWidth - half, x));
-            y = Math.max(half, Math.min(worldHeight - half, y));
+            clampToArena();
             state = State.WALK;
         } else {
             state = State.IDLE;
