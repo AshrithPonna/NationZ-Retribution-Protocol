@@ -2275,6 +2275,21 @@ class GamePanel extends JPanel implements Runnable {
     };
 
     /**
+     * Wave One→Two intermission, spoken by the {@code ???} narrator after every zombie
+     * dies when the Wave One countdown hits zero, immediately before the Wave Two title
+     * card fires.
+     */
+    private static final String[][] INTERMISSION_LINES = {
+            {"???", "Impressive. You are more intuitive than I thought."},
+            {"???", "You definitely aren't ready for my minions..."},
+    };
+
+    /** The witch's spawn beat: a single {@code WITCH} screech, no portrait. */
+    private static final String[][] WITCH_SCREECH_LINES = {
+            {"WITCH", "*Screeches*"},
+    };
+
+    /**
      * The dialogue currently being painted/advanced. Defaults to the intro {@link
      * #DIALOGUE_LINES}; the death sequence swaps in {@link #DEATH_LINES}/{@link
      * #RETURN_LINES} so both flows reuse the same typewriter renderer.
@@ -2384,8 +2399,19 @@ class GamePanel extends JPanel implements Runnable {
      */
     private static final int WAVE_BANNER_MS = 5000;     // banner hold
     private static final int WAVE_SHAKE_MS = 900;       // impact-shake burst as banner hits
-    private static final int WAVE_COUNTDOWN_MS = 45000; // 45 s timer after the banner
+    private static final int WAVE_COUNTDOWN_MS = 45000; // Wave One timer: 45 s after the banner
+    /** Wave Two is a longer 1:30 countdown ("The Puppets"). */
+    private static final int WAVE2_COUNTDOWN_MS = 90000;
     private static final int WAVE_FADE_MS = 600;        // cross-fade / fade-out
+    /**
+     * The active wave's banner text + countdown length. {@link #waveNumber} tracks which
+     * wave is currently on-screen (1 = The Apocalypse, 2 = The Puppets) so the director
+     * knows what to trigger when a timer runs out. These fields let {@link
+     * #paintWaveOverlay} / {@link #updateWaveOverlay} render ANY wave, not just Wave One.
+     */
+    private int waveNumber = 0;
+    private String waveBannerText = "Wave One: The Apocalypse";
+    private long waveCountdownMs = WAVE_COUNTDOWN_MS;
     private static final int WAVE_BANNER_CELL = 6;      // big banner text
     private static final int WAVE_COUNT_CELL = 4;       // smaller countdown text
     private static final int WAVE_SETTLE_MS = 1200;     // countdown one-shot wave settle
@@ -2396,6 +2422,25 @@ class GamePanel extends JPanel implements Runnable {
     private volatile int shakeX = 0;
     private volatile int shakeY = 0;
     private final java.util.List<BufferedImage> hourglassFrames = new java.util.ArrayList<>();
+
+    /**
+     * Witch enemy sprite sheet ({@code WitchAsset.png}, a single-row strip laid out
+     * identically to {@code zombie.png}: 40 tiles of 32x32). Because the layout matches,
+     * the witch is just an {@link Enemy} built from this sheet, reusing all zombie AI and
+     * combat. {@code null} (best-effort) if the file is missing, in which case no witch
+     * spawns. Loaded in the constructor.
+     */
+    private SpriteSheet witchSheet;
+
+    /**
+     * Lightweight dialogue-driven cutscene state, shared by the Wave One→Two intermission
+     * (the {@code ???} narrator) and the witch's spawn screech. When {@code true}, the
+     * scripted runner {@link #updateScriptedDialogue} owns the on-screen dialogue and the
+     * normal intro {@link #updateDialogue} defers to it (and the wave spawn director pauses
+     * so the field stays clear while a line plays). Single-writer on the loop thread.
+     */
+    private volatile boolean scriptedDialogue = false;
+    private Runnable scriptedDialogueOnComplete;        // loop-thread only
 
     /**
      * Title-screen state machine. The game boots into {@link GameState#TITLE}: an 8-bit
@@ -3726,14 +3771,18 @@ class GamePanel extends JPanel implements Runnable {
         }
         int elapsed = HEALTH_SPARKLE_MS - healthSparkleMillis;
         int frame = (int) ((elapsed / HEALTH_SPARKLE_FRAME_MS) % healthSparkleFrames.size());
-        // Size the ring relative to the survivor so it fully surrounds them, and keep the
-        // sprite undistorted (tiles are 46x48): the height drives the width via the aspect.
+        // Size the ring relative to the survivor and keep it undistorted (tiles 46x48):
+        // the height drives the width via the aspect.
         int base = Math.max(1, (int) Math.round(player.getSpriteSize() * scale));
         int h = Math.max(1, Math.round(base * HEALTH_SPARKLE_COVER));
         int w = Math.max(1, Math.round(h * healthSparkleAspect));
-        // Centre the ring on the player's body so the survivor sits inside it.
-        int px = offsetX + (int) Math.round(player.getX() * scale) - w / 2;
-        int py = offsetY + (int) Math.round(player.getY() * scale) - h / 2;
+        // Halo placement: centre the ring horizontally on the survivor and float it so its
+        // middle sits just above the crown of the head (top of the sprite), like a halo.
+        int pcx = offsetX + (int) Math.round(player.getX() * scale);
+        int pcy = offsetY + (int) Math.round(player.getY() * scale);
+        int headTop = pcy - base / 2;
+        int px = pcx - w / 2;
+        int py = headTop - h / 2;
         Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
         g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
                 RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
