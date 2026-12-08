@@ -2067,7 +2067,8 @@ class GamePanel extends JPanel implements Runnable {
     private static final int BTN_PLAY_AT_MS = 3800;    // Play fades in as the bunny nears centre
     private static final int BTN_SIDE_AT_MS = 4400;    // Update+Credits fade in after Play
     private static final int BTN_FADE_MS = 500;        // per-button fade duration
-    private static final int BUNNY_FRAME_MS = 160;     // per-frame of the idle/walk loops
+    private static final int BUNNY_FRAME_MS = 160;     // per-frame of the idle loop
+    private static final int WALK_FRAME_MS = 80;       // per-frame of the walk loop (fast legs)
     private static final int TRANSITION_MS = 900;      // fade-to-black handoff
 
     public GamePanel(String mapPath, Player player) {
@@ -4034,17 +4035,15 @@ class GamePanel extends JPanel implements Runnable {
         int cx = (int) Math.round(START_X + (REST_X - START_X) * t);
         boolean moving = t < 1f;
 
-        // Pick walk frames while moving, idle frames once settled. While walking, advance
-        // the frame by DISTANCE travelled (not time) so each step plants under the feet
-        // instead of the sprite sliding across the ground. A long stride = slow, menacing
-        // leg cadence that matches the (also slowed) travel speed.
+        // Pick walk frames while moving, idle frames once settled. The walk cycle is
+        // advanced by TIME (not distance): the body creeps slowly to centre but the legs
+        // still pump through ALL FOUR row-3 frames at a quick cadence, so it reads as a
+        // slow, deliberate, menacing stomp rather than freezing on the first two steps.
         java.util.List<BufferedImage> frames;
         int fi;
         if (moving && !bunnyWalkFrames.isEmpty()) {
             frames = bunnyWalkFrames;
-            int stridePx = drawW + drawW / 2;            // panel px per step (slow stomp)
-            int travelled = Math.abs(cx - START_X);
-            fi = (travelled / stridePx) % frames.size();
+            fi = (int) ((titleMillis / WALK_FRAME_MS) % frames.size());
         } else {
             frames = bunnyIdleFrames.isEmpty() ? bunnyWalkFrames : bunnyIdleFrames;
             fi = (int) ((titleMillis / BUNNY_FRAME_MS) % Math.max(1, frames.size()));
