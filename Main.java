@@ -904,6 +904,17 @@ class Player {
         return moving;
     }
 
+    /**
+     * Restores health from a successful-parry reward, clamped to {@link #MAX_HEALTH}.
+     * Called in small increments over the sparkle duration so the bar climbs smoothly.
+     */
+    public void addHeal(int amount) {
+        if (dead || amount <= 0) {
+            return;
+        }
+        health = Math.min(MAX_HEALTH, health + amount);
+    }
+
     /** Current human health (0..MAX_HEALTH), used by the HUD. */
     public int getHealth() {
         return health;
@@ -1036,6 +1047,18 @@ class Enemy {
     private float x;
     private float y;
     private float speed = 90f; // map pixels / second; zombies shamble
+
+    /**
+     * Multiplier applied to the chase {@code speed} as Wave One escalates over time.
+     * Starts at 1.0; {@link GamePanel} raises it via {@link #setSpeedScale(float)} the
+     * longer the player survives, so later zombies close in noticeably faster.
+     */
+    private float speedMul = 1f;
+
+    /** Sets the chase-speed multiplier used by {@link #update(long, Player, int, int)}. */
+    public void setSpeedScale(float mul) {
+        speedMul = Math.max(0.1f, mul);
+    }
 
     /**
      * Centre-to-centre distance (map px) where a zombie stops and swings.
@@ -1526,8 +1549,8 @@ class Enemy {
             }
 
             float dt = deltaMillis / 1000f;
-            x += (dx / dist) * speed * dt;
-            y += (dy / dist) * speed * dt;
+            x += (dx / dist) * speed * speedMul * dt;
+            y += (dy / dist) * speed * speedMul * dt;
 
             int half = spriteDrawSize / 2;
             x = Math.max(half, Math.min(worldWidth - half, x));
@@ -1811,6 +1834,53 @@ class GamePanel extends JPanel implements Runnable {
     private int[][] enemySpawns = { { 376, 702 }, { 1356, 579 } };
     private static final int ENEMY_RESPAWN_DELAY = 1200;
 
+    /**
+     * Wave One escalation. As the player survives longer the horde gets genuinely harder:
+     * each freshly-spawned zombie chases faster ({@link #ENEMY_MAX_SPEED_MUL}) and the
+     * respawn gap between kills shrinks toward {@link #ENEMY_MIN_RESPAWN_DELAY}. The ramp
+     * is driven by {@link #waveElapsedMillis} (ms since the player took control) and is
+     * fully maxed after {@link #WAVE_DIFFICULTY_RAMP_MS}.
+     */
+    private static final int WAVE_DIFFICULTY_RAMP_MS = 90_000;
+    private static final float ENEMY_MAX_SPEED_MUL = 2.3f;
+    private static final int ENEMY_MIN_RESPAWN_DELAY = 320;
+    /** Tracks how long the live wave (post-dialogue gameplay) has been running. */
+    private long waveElapsedMillis = 0;
+
+    /** Difficulty progress for Wave One, 0..1, based on survival time. */
+    private float waveDifficulty() {
+        return Math.min(1f, waveElapsedMillis / (float) WAVE_DIFFICULTY_RAMP_MS);
+    }
+
+    /** Chase-speed multiplier for a zombie spawned at the current difficulty level. */
+    private float currentEnemySpeedMul() {
+        return 1f + (ENEMY_MAX_SPEED_MUL - 1f) * waveDifficulty();
+    }
+
+    /** Respawn gap (ms) at the current difficulty level: shrinks as the horde escalates. */
+    private int currentRespawnDelay() {
+        float d = waveDifficulty();
+        return (int) Math.round(ENEMY_RESPAWN_DELAY - (ENEMY_RESPAWN_DELAY - ENEMY_MIN_RESPAWN_DELAY) * d);
+    }
+
+    /**
+     * Parry health reward: after a successful parry finishes, a looping sparkle sprite
+     * ({@code HealthAsset.png}, 288x32 = 9 tiles of 32x32) rides the survivor while their
+     * health climbs a small amount, animated up over {@link #HEALTH_SPARKLE_MS} so the bar
+     * visibly fills for the duration of the effect. {@code healthSparkleMillis} counts the
+     * remaining effect time (single-writer on the loop thread).
+     */
+    private final java.util.List<BufferedImage> healthSparkleFrames = new java.util.ArrayList<>();
+    private static final int HEALTH_SPARKLE_MS = 1600;
+    private static final int HEALTH_SPARKLE_FRAME_MS = 80;
+    private static final int HEALTH_SPARKLE_HEAL = 10;
+    private static final int HEALTH_SPARKLE_DRAW = 64; // map-px draw size of the sparkle
+    /** Matches Player.PARRY_DURATION: the sparkle starts after the parry star clears. */
+    private static final int PARRY_FX_DURATION = 360;
+    private int healthSparkleMillis = 0;
+    private int healthSparklePendingMillis = 0; // wait for the parry star to finish first
+    private int healthSparkleHealed = 0;        // HP already paid out this sparkle
+
     /** Total coins collected, shown by the HUD coin counter. */
     private int coinsCollected = 0;
 
@@ -1879,10 +1949,11 @@ class GamePanel extends JPanel implements Runnable {
     /** Speed the spin animation advances at (ms per frame). */
     private static final int COIN_SPIN_MS = 90;
 
-    /** On-screen (px) size of the HUD health/coin icons and the pixel digit cell. */
-    private static final int HUD_ICON_SIZE = 26;
+    /** On-screen (px) size of the HUD heart/coin icons (enlarged so the heart matches
+     *  the coin) and the pixel digit cell. */
+    private static final int HUD_ICON_SIZE = 40;
     private static final int HUD_ICON_GAP = 10;
-    private static final int HUD_DIGIT_CELL = 4; // screen px per pixel-font "pixel"
+    private static final int HUD_DIGIT_CELL = 6; // screen px per pixel-font "pixel"
 
     /**
      * Dialogue/chat box: appears {@link #DIALOGUE_TRIGGER_MS} after the panel loads. The
@@ -2056,6 +2127,33 @@ class GamePanel extends JPanel implements Runnable {
         loadCoinFrames();
         loadDialoguePortrait();
         loadHourglassFrames();
+        loadHealthSparkleFrames();
+    }
+
+    /**
+     * Loads the parry health-reward sparkle strip (assets/sprites/HealthAsset.png,
+     * 288x32 = 9 tiles of 32x32) that rides the survivor after a successful parry.
+     * Best-effort: if the file is missing the heal still applies, just without the sprite.
+     */
+    private void loadHealthSparkleFrames() {
+        try {
+            BufferedImage strip = ImageIO.read(new File(Main.SPRITE_DIR + "/HealthAsset.png"));
+            if (strip == null) {
+                return;
+            }
+            int tile = strip.getHeight(); // square tiles, height = width (32)
+            int count = strip.getWidth() / tile;
+            for (int i = 0; i < count; i++) {
+                BufferedImage frame = new BufferedImage(tile, tile, BufferedImage.TYPE_INT_ARGB);
+                Graphics2D g = frame.createGraphics();
+                g.drawImage(strip, 0, 0, tile, tile,
+                        i * tile, 0, (i + 1) * tile, tile, null);
+                g.dispose();
+                healthSparkleFrames.add(frame);
+            }
+        } catch (IOException e) {
+            System.err.println("Health sparkle strip not loaded: " + e.getMessage());
+        }
     }
 
     /**
@@ -2345,22 +2443,28 @@ class GamePanel extends JPanel implements Runnable {
                 if (controlsEnabled) {
                     // Update every live zombie. A zombie that has fully vanished drops its
                     // coin, frees its slot, and starts that slot's independent respawn timer.
+                    // Wave One escalates the longer the player survives (drives the
+                    // chase-speed multiplier applied to every live zombie below).
+                    waveElapsedMillis += deltaMillis;
+                    float speedMul = currentEnemySpeedMul();
                     for (int i = 0; i < enemySlots.length; i++) {
                         Enemy e = enemySlots[i];
                         if (e == null) {
                             continue;
                         }
+                        e.setSpeedScale(speedMul);
                         e.update(deltaMillis, player, mapImage.getWidth(), mapImage.getHeight());
                         if (e.isGone()) {
                             coins.add(new CoinPickup(e.getX(), e.getY()));
                             enemySlots[i] = null;
-                            respawnTimers[i] = ENEMY_RESPAWN_DELAY;
+                            respawnTimers[i] = currentRespawnDelay();
                         }
                     }
                     resolveMelee();
                     resolveBlock();
                     updateCoins(deltaMillis);
                     updateEnemyRespawn(deltaMillis);
+                    updateHealthSparkle(deltaMillis);
                 }
                 tickOverlays(deltaMillis);
             }
@@ -2582,9 +2686,11 @@ class GamePanel extends JPanel implements Runnable {
             float impactY = player.getY() + dy * 0.6f;
             if (player.isBlocking() && player.isInParryWindow()) {
                 // Perfectly-timed parry: flashy star + stagger the zombie (no damage),
-                // shoving it backward away from the player.
+                // shoving it backward away from the player. Once the star finishes, a
+                // health sparkle rides the survivor and heals them a small amount.
                 player.triggerParryFx(impactX, impactY);
                 enemy.parryStagger(player.getX(), player.getY());
+                healthSparklePendingMillis = PARRY_FX_DURATION;
             } else if (player.isBlocking()) {
                 // Normal block: deflect with a silver ring, push the zombie back.
                 player.triggerBlockFx(impactX, impactY);
@@ -2677,6 +2783,8 @@ class GamePanel extends JPanel implements Runnable {
         if (player != null) {
             player.drawBlockFx(g2d, scale, offsetX, offsetY);
         }
+        // Post-parry health sparkle rides the survivor (world-space, so it follows them).
+        paintHealthSparkle(g2d);
         // Coin pickups lie on the floor: drawn over the scene, under the FX/HUD.
         drawCoins(g2d);
 
@@ -2905,6 +3013,81 @@ class GamePanel extends JPanel implements Runnable {
     }
 
     /**
+     * Drives the post-parry health reward. After {@link #PARRY_FX_DURATION} ms (so the
+     * star burst clears first) a {@link #HEALTH_SPARKLE_MS} sparkle begins riding the
+     * survivor; health is added in proportion to the elapsed sparkle time so the bar
+     * visibly climbs for the whole duration of the effect. All state is single-writer on
+     * the loop thread; the draw happens in {@link #paintHealthSparkle}.
+     */
+    private void updateHealthSparkle(long deltaMillis) {
+        if (player == null || player.isDead()) {
+            healthSparkleMillis = 0;
+            healthSparklePendingMillis = 0;
+            return;
+        }
+        if (healthSparkleMillis <= 0) {
+            if (healthSparklePendingMillis > 0) {
+                healthSparklePendingMillis -= (int) deltaMillis;
+                if (healthSparklePendingMillis <= 0) {
+                    healthSparklePendingMillis = 0;
+                    healthSparkleMillis = HEALTH_SPARKLE_MS;
+                    healthSparkleHealed = 0;
+                }
+            }
+            return;
+        }
+        healthSparkleMillis -= (int) deltaMillis;
+        int elapsed = HEALTH_SPARKLE_MS - Math.max(0, healthSparkleMillis);
+        int target = (int) Math.round(HEALTH_SPARKLE_HEAL * (elapsed / (float) HEALTH_SPARKLE_MS));
+        int toAdd = target - healthSparkleHealed;
+        if (toAdd > 0) {
+            player.addHeal(toAdd);
+            healthSparkleHealed = target;
+        }
+        if (healthSparkleMillis <= 0) {
+            healthSparkleMillis = 0;
+            // Ensure the full reward lands even if rounding left a point or two out.
+            int remainder = HEALTH_SPARKLE_HEAL - healthSparkleHealed;
+            if (remainder > 0) {
+                player.addHeal(remainder);
+                healthSparkleHealed = HEALTH_SPARKLE_HEAL;
+            }
+        }
+    }
+
+    /**
+     * Draws the looping HealthAsset sparkle centred on the survivor (world-space, so it
+     * moves with them) while the parry heal is in progress. Fades out over the last
+     * quarter of the effect.
+     */
+    private void paintHealthSparkle(Graphics2D g2d) {
+        if (healthSparkleMillis <= 0 || player == null || healthSparkleFrames.isEmpty()) {
+            return;
+        }
+        int elapsed = HEALTH_SPARKLE_MS - healthSparkleMillis;
+        int frame = (int) ((elapsed / HEALTH_SPARKLE_FRAME_MS) % healthSparkleFrames.size());
+        int size = Math.max(1, (int) Math.round(HEALTH_SPARKLE_DRAW * scale));
+        int px = offsetX + (int) Math.round(player.getX() * scale) - size / 2;
+        int py = offsetY + (int) Math.round(player.getY() * scale) - size;
+        Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        // Fade out over the final 25% of the sparkle.
+        float fade = Math.min(1f, healthSparkleMillis / (HEALTH_SPARKLE_MS * 0.25f));
+        BufferedImage img = healthSparkleFrames.get(frame);
+        if (fade >= 0.999f) {
+            g2d.drawImage(img, px, py, size, size, null);
+        } else {
+            java.awt.image.RescaleOp op = new java.awt.image.RescaleOp(
+                    new float[] { 1f, 1f, 1f, fade }, new float[] { 0f, 0f, 0f, 0f }, null);
+            g2d.drawImage(op.filter(img, null), px, py, size, size, null);
+        }
+        if (prev != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
+        }
+    }
+
+    /**
      * Draws the small HUD indicators immediately to the LEFT of the health bar: a heart
      * icon (first frame of the breaking-heart strip), then a coin icon (first spin frame)
      * followed by an 8-bit pixel count of coins collected. Laid out right-to-left so the
@@ -2913,41 +3096,50 @@ class GamePanel extends JPanel implements Runnable {
     private void paintHudIndicators(Graphics2D g2d, int panelW) {
         final int barY = HEALTH_BAR_PAD;
         int barLeftX;
+        int barRightX = panelW - HEALTH_BAR_PAD;
+        int barBottomY;
         int barCenterY;
         if (barUnder != null) {
             int trackW = Math.round(barUnder.getWidth() * HEALTH_BAR_SCALE);
             int trackH = Math.round(barUnder.getHeight() * HEALTH_BAR_SCALE);
             barLeftX = panelW - HEALTH_BAR_PAD - trackW;
             barCenterY = barY + trackH / 2;
+            barBottomY = barY + trackH;
         } else {
             barLeftX = panelW - HEALTH_BAR_PAD;
             barCenterY = barY + HUD_ICON_SIZE / 2;
+            barBottomY = barY + HUD_ICON_SIZE;
         }
-        int iconY = barCenterY - HUD_ICON_SIZE / 2;
 
         final String count = Integer.toString(coinsCollected);
         final int digitW = 3 * HUD_DIGIT_CELL;
         final int digitGap = HUD_DIGIT_CELL;
         final int numberW = count.length() * digitW + Math.max(0, count.length() - 1) * digitGap;
 
-        // Right-to-left: heart (nearest the bar), then the coin number, then the coin icon.
-        int heartX = barLeftX - HUD_ICON_GAP - HUD_ICON_SIZE;
-        int numX = heartX - HUD_ICON_GAP - numberW;
-        int coinX = numX - HUD_ICON_GAP - HUD_ICON_SIZE;
-
         Object prevInterp = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
         g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
                 RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
 
+        // Heart sits to the LEFT of the bar, vertically centred on it, enlarged to the
+        // same size as the coin icon.
+        int heartX = barLeftX - HUD_ICON_GAP - HUD_ICON_SIZE;
+        int heartY = barCenterY - HUD_ICON_SIZE / 2;
         if (!heartFrames.isEmpty()) {
-            g2d.drawImage(heartFrames.get(0), heartX, iconY,
+            g2d.drawImage(heartFrames.get(0), heartX, heartY,
                     HUD_ICON_SIZE, HUD_ICON_SIZE, null);
         }
+
+        // Coin UI now lives UNDER the bar, right-aligned (shifted to the right edge).
+        int coinRowTop = barBottomY + HUD_ICON_GAP;
+        int coinCenterY = coinRowTop + HUD_ICON_SIZE / 2;
+        // Right-to-left within the row: coin count (nearest the right edge), then icon.
+        int numX = barRightX - numberW;
+        int coinX = numX - HUD_ICON_GAP - HUD_ICON_SIZE;
         if (!coinSpin.isEmpty()) {
-            g2d.drawImage(coinSpin.get(0), coinX, iconY,
+            g2d.drawImage(coinSpin.get(0), coinX, coinRowTop,
                     HUD_ICON_SIZE, HUD_ICON_SIZE, null);
         }
-        drawPixelDigits(g2d, count, numX, barCenterY - (5 * HUD_DIGIT_CELL) / 2,
+        drawPixelDigits(g2d, count, numX, coinCenterY - (5 * HUD_DIGIT_CELL) / 2,
                 new java.awt.Color(255, 226, 120)); // gold, matches the coin
 
         if (prevInterp != null) {
