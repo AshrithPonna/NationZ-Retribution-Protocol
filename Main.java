@@ -2025,7 +2025,7 @@ class GamePanel extends JPanel implements Runnable {
     private volatile DeathPhase deathPhase = DeathPhase.NONE;
     private int deathPhaseMillis = 0;         // loop-thread only (current phase clock)
     private int deathWashMillis = 0;          // loop-thread only (red wash fade-in)
-    private float heartFill = 0f;             // loop-thread only (0..1 blood meter)
+    private volatile float heartFill = 0f;    // EDT click writes, loop drains (0..1 meter)
     private float deathLineElapsed = 0f;      // loop-thread only (auto-advance clock)
     /** Heart click-target, recomputed each paint so the loop-thread click can hit-test it. */
     private volatile java.awt.Rectangle heartClickRect = new java.awt.Rectangle();
@@ -2191,9 +2191,11 @@ class GamePanel extends JPanel implements Runnable {
             public void mousePressed(MouseEvent e) {
                 requestFocusInWindow();
                 // On the title screen (and its sub-views) clicks drive the menu; in-game
-                // dialogue auto-advances on a timer so clicks there only grab focus.
+                // clicks drive the SKIP control and the heart-reanimate minigame.
                 if (state != GameState.PLAYING && state != GameState.TRANSITION) {
                     handleTitleClick(e.getX(), e.getY());
+                } else if (state == GameState.PLAYING) {
+                    handlePlayingClick(e.getX(), e.getY());
                 }
             }
         });
@@ -2902,9 +2904,14 @@ class GamePanel extends JPanel implements Runnable {
         if (player != null) {
             paintDamageVignette(g2d, panelW, panelH);
         }
-        // On-death semi-transparent red screen with the centered heart-pop animation.
-        if (player != null && deathOverlayMillis > 0) {
-            paintDeathScreen(g2d, panelW, panelH);
+        // On-death overlays. During the reanimate flow the death sequence (heart minigame)
+        // owns the red wash; otherwise the classic heart-pop death screen shows.
+        if (player != null) {
+            if (deathPhase != DeathPhase.NONE) {
+                paintDeathSequence(g2d, panelW, panelH);
+            } else if (deathOverlayMillis > 0) {
+                paintDeathScreen(g2d, panelW, panelH);
+            }
         }
 
         // Health bar HUD (top-right, padded). Drawn above the red overlays so it stays
@@ -2919,9 +2926,29 @@ class GamePanel extends JPanel implements Runnable {
         }
         // Dialogue/chat box (portrait + wavy 8-bit text) on top of the HUD.
         paintDialogueBox(g2d, panelW, panelH);
+        // SKIP control during the intro dialogue cinematic (same theme as title buttons).
+        paintSkipButton(g2d, panelW, panelH);
         // Wave One title card + countdown (drawn above everything, centred top).
         paintWaveOverlay(g2d, panelW, panelH);
         g2d.dispose();
+    }
+
+    /**
+     * Draws the themed SKIP button in the bottom-right while the intro dialogue cinematic
+     * is running (not during the death flow). Clicking it jumps straight to the moment
+     * just before the screen shake ({@link #finishIntroDialogue}).
+     */
+    private void paintSkipButton(Graphics2D g2d, int panelW, int panelH) {
+        if (!(dialogueActive && dialogueTriggered && !controlsEnabled
+                && deathPhase == DeathPhase.NONE)) {
+            skipButtonRect = new java.awt.Rectangle();
+            return;
+        }
+        int w = 150;
+        int h = 44;
+        int margin = 22;
+        skipButtonRect = new java.awt.Rectangle(panelW - margin - w, panelH - margin - h, w, h);
+        paintPixelButton(g2d, skipButtonRect, "SKIP", 255, false);
     }
 
     /**
@@ -4067,6 +4094,82 @@ class GamePanel extends JPanel implements Runnable {
                 RenderingHints.VALUE_INTERPOLATION_BILINEAR);
     }
 
+    /**
+     * Renders the heart minigame overlay for the death→reanimate flow. A persistent red
+     * wash sits under everything. During {@link DeathPhase#MINIGAME} a clickable heart is
+     * drawn "filling with blood" from the bottom according to {@link #heartFill}, with a
+     * pulsing glow and a pixel-font prompt; {@link #heartClickRect} records its bounds for
+     * click hit-testing. No heart is shown during the dialogue/return/resume phases.
+     */
+    private void paintDeathSequence(Graphics2D g2d, int panelW, int panelH) {
+        if (deathPhase == DeathPhase.NONE) {
+            return;
+        }
+        // Red wash fades in over the death fade window, then holds; fades back out on resume.
+        float fade = Math.min(1f, deathWashMillis / (float) DEATH_FADE_IN_MS);
+        g2d.setColor(new java.awt.Color(120, 0, 0, (int) (150f * fade)));
+        g2d.fillRect(0, 0, panelW, panelH);
+
+        if (deathPhase != DeathPhase.MINIGAME) {
+            return; // dialogue / return / resume: wash only (dialogue box painted separately)
+        }
+
+        if (heartFrames.isEmpty()) {
+            return;
+        }
+        BufferedImage heart = heartFrames.get(heartFrames.size() - 1);
+        float cx = panelW / 2f;
+        float cy = panelH / 2f;
+        float base = Math.min(panelW, panelH) * 0.30f;
+        // Gentle idle pulse while the player works.
+        float scale = 1f + 0.05f * (float) Math.sin(deathPhaseMillis / 240f);
+        float size = base * scale;
+        if (size < 1f) {
+            size = 1f;
+        }
+
+        // Soft glow behind the heart.
+        float glowR = size * 0.95f;
+        java.awt.Color glowClear = new java.awt.Color(255, 120, 120, 0);
+        java.awt.Color glow = new java.awt.Color(255, 90, 90, 150);
+        g2d.setPaint(new java.awt.RadialGradientPaint(cx, cy, Math.max(1f, glowR),
+                new float[] { 0f, 1f }, new java.awt.Color[] { glow, glowClear }));
+        g2d.fill(new java.awt.geom.Ellipse2D.Float(cx - glowR, cy - glowR, glowR * 2, glowR * 2));
+
+        // Heart filled with blood from the bottom up to heartFill. Render the heart into
+        // an offscreen so SRC_ATOP tints only its opaque pixels, then blit it back crisp.
+        int hs = (int) size;
+        BufferedImage canvas = new BufferedImage(hs, hs, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D cg = canvas.createGraphics();
+        cg.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        cg.drawImage(heart, 0, 0, hs, hs, null);
+        if (heartFill > 0f) {
+            cg.setComposite(java.awt.AlphaComposite.SrcAtop);
+            int fillH = Math.round(hs * heartFill);
+            cg.setColor(new java.awt.Color(200, 20, 30));
+            cg.fillRect(0, hs - fillH, hs, fillH);
+        }
+        cg.dispose();
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        g2d.drawImage(canvas, (int) (cx - size / 2f), (int) (cy - size / 2f), hs, hs, null);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+
+        heartClickRect = new java.awt.Rectangle((int) (cx - size / 2f),
+                (int) (cy - size / 2f), hs, hs);
+
+        // Prompt under the heart.
+        String prompt = "CLICK THE HEART";
+        int cell = 3;
+        int charAdv = 6 * cell;
+        int tw = prompt.length() * charAdv - cell;
+        int py = (int) (cy + size / 2f) + 24;
+        drawPixelText(g2d, prompt, panelW / 2 - tw / 2, py, cell,
+                new java.awt.Color(255, 220, 220), 0, false, 0, 0);
+    }
+
     /** Back-easing for the heart's overshoot "pop" (grows past 1 then settles). */
     private static float easeOutBack(float x) {
         final float c1 = 1.70158f;
@@ -4530,6 +4633,28 @@ class GamePanel extends JPanel implements Runnable {
         introFocus = 0;
         transitionMillis = 0;
         state = GameState.TRANSITION;
+    }
+
+    /**
+     * Handles in-game clicks. While the death→reanimate heart minigame is active, a click
+     * on the heart adds blood to the meter. Otherwise a click on the intro SKIP button
+     * jumps straight to the moment just before the screen shake. EDT-only.
+     */
+    public void handlePlayingClick(int mx, int my) {
+        java.awt.Point p = new java.awt.Point(mx, my);
+        if (deathPhase == DeathPhase.MINIGAME) {
+            if (heartClickRect.contains(p)) {
+                heartFill += HEART_CLICK_GAIN;
+                if (heartFill > 1f) {
+                    heartFill = 1f;
+                }
+            }
+        } else if (deathPhase == DeathPhase.NONE) {
+            if (dialogueActive && dialogueTriggered && !controlsEnabled
+                    && skipButtonRect.contains(p)) {
+                finishIntroDialogue();
+            }
+        }
     }
 
     /** Maps a point to a title action; returns nothing but mutates state. EDT-only. */
