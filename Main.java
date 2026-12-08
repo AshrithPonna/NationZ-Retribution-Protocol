@@ -3893,87 +3893,114 @@ class GamePanel extends JPanel implements Runnable {
     }
 
     /**
-     * The 8-bit title. Both lines reveal with a quick typewriter pass and then keep a
-     * continuous travelling wave; red pixel "blood" drips lengthen beneath the letters
-     * and slowly reset, giving a gory animated logo.
+     * The 8-bit title on ONE line: "NATIONZ: RETRIBUTION PROTOCOL", sized to fit the
+     * panel width. It reveals with a quick typewriter pass and then keeps a continuous
+     * travelling wave, drawn as crisp red glyphs with a 1-cell black outline (retro, not
+     * blurred). Animated blood drips hang from the baseline of the letters.
      */
     private void paintTitleLogo(Graphics2D g2d, int panelW, int panelH) {
-        String[] lines = {"NATIONZ:", "RETRIBUTION PROTOCOL"};
-        int cell = panelW < 720 ? 6 : 9;
+        String s = "NATIONZ: RETRIBUTION PROTOCOL";
+        int charCount = s.length();
+        // Pick a pixel cell size so the whole line fits ~92% of the width, clamped for
+        // retro legibility (never a blurry giant, never a hairline).
+        int fitCell = (int) ((panelW * 0.92) / (6.0 * charCount));
+        int cell = Math.max(2, Math.min(fitCell, 7));
         int charAdv = 6 * cell;
-        int totalChars = 0;
-        for (String l : lines) {
-            totalChars += l.length();
-        }
-        // Typewriter reveal mapped across all title characters.
-        int revealed = (int) Math.min(totalChars,
-                (titleMillis / (float) TITLE_REVEAL_MS) * totalChars);
+        // Typewriter reveal.
+        int revealed = (int) Math.min(charCount,
+                (titleMillis / (float) TITLE_REVEAL_MS) * charCount);
 
-        int topY = (int) (panelH * 0.16);
-        int lineGap = 10 * cell;
+        int topY = (int) (panelH * 0.15);
+        int lineW = charCount * charAdv - cell;
+        int x = panelW / 2 - lineW / 2;
         float seconds = titleMillis / 1000f;
+        int show = Math.max(0, Math.min(charCount, revealed));
 
-        int budget = revealed;
-        for (int li = 0; li < lines.length; li++) {
-            String s = lines[li];
-            int show = Math.max(0, Math.min(s.length(), budget));
-            int lineW = s.length() * charAdv - cell;
-            int x = panelW / 2 - lineW / 2;
-            int top = topY + li * lineGap;
-
-            // Blood drips: deterministic streaks that grow then snap, under drawn chars.
-            if (state == GameState.TITLE) {
-                paintTitleBlood(g2d, s, x, top, cell, charAdv, show);
-            }
-            // Dark drop-shadow for depth, then the continuous-wave text on top.
-            drawPixelTextWavy(g2d, s, x + cell / 2, top + cell / 2, cell,
-                    new java.awt.Color(20, 0, 0), show, seconds, li, cell * 0.6f);
-            java.awt.Color hot = new java.awt.Color(210, 34, 40);
-            drawPixelTextWavy(g2d, s, x, top, cell, hot, show, seconds, li, cell * 0.6f);
-            budget -= s.length();
+        // Blood first so it reads as flowing out from behind the letters.
+        if (state == GameState.TITLE) {
+            paintTitleBlood(g2d, s, x, topY, cell, charAdv, show);
         }
+        // 1-cell black outline in the 4 cardinal directions, then the red glyph fill.
+        java.awt.Color ink = new java.awt.Color(6, 6, 10);
+        for (int o = 1; o <= 1; o++) {
+            drawPixelTextWavy(g2d, s, x + o * cell, topY, cell, ink, show, seconds, 0, cell * 0.6f);
+            drawPixelTextWavy(g2d, s, x - o * cell, topY, cell, ink, show, seconds, 0, cell * 0.6f);
+            drawPixelTextWavy(g2d, s, x, topY + o * cell, cell, ink, show, seconds, 0, cell * 0.6f);
+            drawPixelTextWavy(g2d, s, x, topY - o * cell, cell, ink, show, seconds, 0, cell * 0.6f);
+        }
+        // Chunky NES fill: a dark-red base with a bright-red highlight offset up-left.
+        drawPixelTextWavy(g2d, s, x, topY, cell, new java.awt.Color(150, 18, 24),
+                show, seconds, 0, cell * 0.6f);
+        drawPixelTextWavy(g2d, s, x, topY, cell - 1, new java.awt.Color(232, 54, 58),
+                show, seconds, 0, cell * 0.6f);
 
         // Tagline fades in once the logo has settled.
         if (titleMillis > BTN_PLAY_AT_MS) {
             int tagCell = 3;
-            String tag = "SURVIVE. HUNT. RETRIBUTE.";
+            String tag = "A CS18000 PROJECT";
             int tw = tag.length() * (6 * tagCell) - tagCell;
             int ta = fadeAlpha(titleMillis - BTN_PLAY_AT_MS, BTN_FADE_MS);
             drawPixelText(g2d, tag, panelW / 2 - tw / 2,
-                    topY + 2 * lineGap + cell, tagCell,
+                    topY + 11 * cell + cell, tagCell,
                     new java.awt.Color(150, 160, 185, ta), 0, false, 0, 0);
         }
     }
 
-    /** Animated blood drips hanging beneath the revealed title characters. */
+    /**
+     * Animated blood: dark red pools under the letter baseline with pixel drips of
+     * varying length that stretch and snap, plus detached droplets that fall away and
+     * reset. Every element is drawn as blocky {@code cell}-sized squares so it reads as
+     * NES gore, not a soft gradient.
+     */
     private void paintTitleBlood(Graphics2D g2d, String s, int x, int top, int cell,
                                  int charAdv, int show) {
         java.awt.Color prev = g2d.getColor();
         java.awt.Color blood = new java.awt.Color(150, 8, 12);
+        java.awt.Color bloodDark = new java.awt.Color(96, 4, 8);
+        int baseY = top + 7 * cell;                 // just under the glyphs
+        // A thin congealed rim of blood along the baseline so drips start from a source.
+        g2d.setColor(bloodDark);
+        g2d.fillRect(x, baseY - cell, show * charAdv, cell);
+
         for (int i = 0; i < show; i++) {
             if (s.charAt(i) == ' ') {
                 continue;
             }
-            // Every ~third glyph bleeds; each drip cycles over ~1.8 s, offset per column.
-            if ((i % 3) != 0) {
+            // Roughly every 2nd glyph bleeds, using a per-letter pseudo-random source col.
+            if ((i * 7 + 3) % 5 >= 3) {
                 continue;
             }
-            double phase = ((titleMillis + i * 430L) % 1800L) / 1800.0; // 0..1
-            int maxLen = 6 * cell;
-            int len = (int) Math.round(phase * maxLen);
-            int dx = x + i * charAdv + cell;   // a single column within the glyph
-            int dy = top + 7 * cell;           // start just below the glyph
+            int colOffset = ((i * 13) % 4) * cell;   // vary which column drips
+            int dx = x + i * charAdv + colOffset;
+            // Each drip has its own cycle length + phase so they never sync up.
+            long cyc = 1400L + (i * 211L) % 1200L;
+            double phase = ((titleMillis + i * 613L) % cyc) / (double) cyc;
+            int maxLen = (4 + ((i * 5) % 7)) * cell;
+            // Drip grows for the first ~70% of the cycle, then snaps back to nothing.
+            double grow = Math.min(1.0, phase / 0.7);
+            int len = (int) Math.round(grow * maxLen);
+
             g2d.setColor(blood);
-            g2d.fillRect(dx, dy, cell, len);
-            // A fatter droplet pooling at the drip tip.
-            g2d.fillRect(dx - cell / 2, dy + len, cell * 2, cell);
+            g2d.fillRect(dx, baseY, cell, len);
+            if (len > 0) {
+                // Bulbous droplet at the tip (1 cell wider, tapering).
+                g2d.fillRect(dx - cell / 2, baseY + len, cell + cell, cell);
+                g2d.fillRect(dx, baseY + len + cell, cell, cell / 2);
+            }
+            // Detached falling drop in the last stretch of the cycle.
+            if (phase > 0.7) {
+                int fall = (int) Math.round(((phase - 0.7) / 0.3) * (10 * cell));
+                g2d.setColor(bloodDark);
+                g2d.fillRect(dx, baseY + len + cell + fall, cell, cell);
+            }
         }
         g2d.setColor(prev);
     }
 
     /**
-     * Narrator bunny: fades in, walks a couple steps from the left edge to just left of
-     * centre, then idles. A drifting band of dark fog is drawn over its head so the face
+     * Narrator bunny: same on-screen size as the in-game survivor (~212 px tall). Fades
+     * in, walks from the left edge to the horizontal CENTRE of the screen, then switches
+     * to its idle loop in place. A drifting band of dark fog covers its head so the face
      * stays obscured.
      */
     private void paintNarratorBunny(Graphics2D g2d, int panelW, int panelH) {
@@ -3984,15 +4011,16 @@ class GamePanel extends JPanel implements Runnable {
         g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
                 RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
 
-        int drawH = (int) Math.min(panelH * 0.34, 260);
+        // Match the player's in-game render height (48px sprite x 4.41 scale ~= 212).
+        int drawH = 212;
         double aspect = (double) 36 / 32;               // tile is 36x32
         int drawW = (int) Math.round(drawH * aspect);
-        int groundY = (int) (panelH * 0.72);            // feet baseline
+        int groundY = (int) (panelH * 0.66);            // feet baseline (above the buttons)
 
-        // Walk progress: 0 at left edge -> 1 at resting spot (just left of centre).
+        // Walk progress: 0 at left edge -> 1 once centred.
         float t = Math.min(1f, (float) titleMillis / BUNNY_WALK_MS);
         float start = -drawW;
-        float rest = panelW * 0.30f - drawW / 2f;
+        float rest = panelW / 2f;                        // dead centre
         int cx = (int) Math.round(start + (rest - start) * easeOut(t));
 
         // Pick walk frames while moving, idle frames once settled.
@@ -4030,34 +4058,56 @@ class GamePanel extends JPanel implements Runnable {
         }
     }
 
-    /** Layered translucent dark puffs that obscure the bunny's head and slowly drift. */
+    /**
+     * 8-bit fog over the bunny's head. Rather than soft ovals we stamp a grid of chunky
+     * squares whose density comes from two drifting sine fields, then cap it with a
+     * darker, more solid block band right over the face so the head never reads through.
+     * All rects are quantised to a fixed {@code B} (block size) so the smoke is pixelated.
+     */
     private void paintBunnyFog(Graphics2D g2d, int bx, int by, int drawW, int drawH) {
-        int fogTop = by - (int) (drawH * 0.05);
-        int fogH = (int) (drawH * 0.42);
-        // The head sits roughly in the top ~35% of the sprite; keep the face behind fog.
-        int cx0 = bx + (int) (drawW * 0.5);
+        int B = 8;                                   // fog "pixel" size
+        int fogTop = by - (int) (drawH * 0.10);      // start a bit above the head
+        int fogBot = by + (int) (drawH * 0.46);      // cover roughly the upper half
+        int fogLeft = bx - 2 * B;
+        int fogRight = bx + drawW + 2 * B;
         double tsec = titleMillis / 1000.0;
-        Object prev = g2d.getRenderingHint(RenderingHints.KEY_ANTIALIASING);
+
+        Object prevAA = g2d.getRenderingHint(RenderingHints.KEY_ANTIALIASING);
         g2d.setRenderingHint(RenderingHints.KEY_ANTIALIASING,
-                RenderingHints.VALUE_ANTIALIAS_ON);
-        for (int i = 0; i < 5; i++) {
-            double drift = Math.sin(tsec * (0.6 + i * 0.13) + i * 1.7);
-            double rise = Math.cos(tsec * (0.5 + i * 0.1) + i) * fogH * 0.12;
-            int pw = (int) (drawW * (0.7 + i * 0.05));
-            int ph = (int) (fogH * (0.5 + i * 0.05));
-            int px = (int) (cx0 - pw / 2.0 + drift * drawW * 0.18);
-            int py = (int) (fogTop + i * (fogH * 0.07) + rise);
-            int a = 150 - i * 12;
-            g2d.setColor(new java.awt.Color(30, 33, 48, a));
-            g2d.fillOval(px, py, pw, ph);
+                RenderingHints.VALUE_ANTIALIAS_OFF);
+
+        java.awt.Color core = new java.awt.Color(12, 13, 22);   // opaque-ish dark smoke
+        for (int gy = fogTop; gy < fogBot; gy += B) {
+            for (int gx = fogLeft; gx < fogRight; gx += B) {
+                // Two low-frequency drifting waves -> blobby coverage; a vertical fade so
+                // the smoke is densest over the face and thins toward its lower edge.
+                double w1 = Math.sin(gx * 0.06 + tsec * 0.9) + Math.sin(gy * 0.08 - tsec * 0.6);
+                double w2 = Math.sin((gx + gy) * 0.05 + tsec * 0.5);
+                double vfade = 1.0 - ((double) (gy - fogTop) / (fogBot - fogTop)) * 0.55;
+                double d = (w1 * 0.5 + w2 * 0.5 + 1.2) * vfade; // ~0..1.7
+                int a = (int) Math.max(0, Math.min(235, d * 175));
+                if (a < 40) {
+                    continue; // gaps between the puffs let a little bunny show at edges
+                }
+                g2d.setColor(new java.awt.Color(core.getRed(), core.getGreen(),
+                        core.getBlue(), a));
+                g2d.fillRect(gx, gy, B, B);
+            }
         }
-        // A flat dark gradient veil across the head so the face never pops through.
-        g2d.setPaint(new java.awt.GradientPaint(0, fogTop,
-                new java.awt.Color(9, 10, 16, 150), 0, fogTop + fogH,
-                new java.awt.Color(9, 10, 16, 0)));
-        g2d.fillRect(bx - 20, fogTop, drawW + 40, fogH);
-        if (prev != null) {
-            g2d.setRenderingHint(RenderingHints.KEY_ANTIALIASING, prev);
+
+        // Solid dark block band across the face so it is unmistakably hidden.
+        int faceTop = by + (int) (drawH * 0.06);
+        int faceH = (int) (drawH * 0.22);
+        g2d.setColor(new java.awt.Color(10, 11, 18, 210));
+        g2d.fillRect(bx - B, faceTop, drawW + 2 * B, faceH);
+        // A couple brighter grey wisps along the band edges for depth.
+        g2d.setColor(new java.awt.Color(40, 44, 60, 120));
+        int wispY = faceTop + (int) (faceH * 0.5) + (int) (Math.sin(tsec * 0.8) * B);
+        g2d.fillRect(bx - 2 * B, wispY, (int) (drawW * 0.5), B);
+        g2d.fillRect(bx + drawW - (int) (drawW * 0.4), wispY - B, (int) (drawW * 0.6), B);
+
+        if (prevAA != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_ANTIALIASING, prevAA);
         }
     }
 
@@ -4084,34 +4134,77 @@ class GamePanel extends JPanel implements Runnable {
         paintPixelButton(g2d, creditsButtonRect, "CREDITS", sideAlpha, false);
     }
 
-    /** Draws one chunky 8-bit-styled button at the given fade alpha (0 = invisible). */
+    /**
+     * Draws one chunky 8-bit button at the given fade alpha (0 = invisible). The look is
+     * deliberately retro/quantised to a base pixel unit {@code U}: a solid dark outline
+     * with notched (stepped) corners, a bevelled highlight along the top/left and shadow
+     * along the bottom/right, a dithered checkerboard face, and crisp pixel-font text. No
+     * anti-aliasing or rounded corners, so it reads as hand-placed NES UI.
+     */
     private void paintPixelButton(Graphics2D g2d, java.awt.Rectangle r, String label,
                                   int alpha, boolean primary) {
         if (alpha <= 0) {
             return;
         }
+        Object prevAA = g2d.getRenderingHint(RenderingHints.KEY_ANTIALIASING);
+        g2d.setRenderingHint(RenderingHints.KEY_ANTIALIASING,
+                RenderingHints.VALUE_ANTIALIAS_OFF);
+
+        final int U = 4; // base "pixel" of the button chrome
+        int x = r.x, y = r.y, w = (r.width / U) * U, h = (r.height / U) * U;
+
+        java.awt.Color outline = new java.awt.Color(6, 6, 10, alpha);
+        java.awt.Color hi = primary
+                ? new java.awt.Color(232, 96, 100, alpha)
+                : new java.awt.Color(150, 168, 200, alpha);
         java.awt.Color face = primary
                 ? new java.awt.Color(120, 12, 18, alpha)
-                : new java.awt.Color(26, 30, 44, alpha);
-        java.awt.Color edge = primary
-                ? new java.awt.Color(210, 40, 46, alpha)
-                : new java.awt.Color(96, 110, 140, alpha);
-        java.awt.Color text = new java.awt.Color(236, 240, 248, alpha);
+                : new java.awt.Color(30, 36, 54, alpha);
+        java.awt.Color shadow = primary
+                ? new java.awt.Color(70, 4, 8, alpha)
+                : new java.awt.Color(14, 17, 28, alpha);
+        java.awt.Color dither = primary
+                ? new java.awt.Color(150, 24, 30, alpha)
+                : new java.awt.Color(44, 52, 74, alpha);
+        java.awt.Color text = new java.awt.Color(240, 244, 252, alpha);
 
+        // Full silhouette in the dark outline colour; the interior face is inset 1 unit so
+        // a crisp 1-unit black pixel frame remains around every edge.
+        g2d.setColor(outline);
+        g2d.fillRect(x, y, w, h);
+
+        // Interior face inset by 1 unit (the outline stays dark).
+        int ix = x + U, iy = y + U, iw = w - 2 * U, ih = h - 2 * U;
         g2d.setColor(face);
-        g2d.fillRect(r.x, r.y, r.width, r.height);
-        // Pixel-art border: a 1-cell-thick outlined frame.
-        int b = 4;
-        g2d.setColor(edge);
-        g2d.drawRect(r.x, r.y, r.width, r.height);
-        g2d.drawRect(r.x + b, r.y + b, r.width - 2 * b, r.height - 2 * b);
+        g2d.fillRect(ix, iy, iw, ih);
+        // Checkerboard dither across the face (every other unit cell).
+        g2d.setColor(dither);
+        for (int cy = 0; cy < ih; cy += U) {
+            for (int cx2 = 0; cx2 < iw; cx2 += U) {
+                if ((((cy / U) + (cx2 / U)) & 1) == 0) {
+                    g2d.fillRect(ix + cx2, iy + cy, U, U);
+                }
+            }
+        }
+        // Bevel: highlight on top+left, shadow on bottom+right (1 unit each).
+        g2d.setColor(hi);
+        g2d.fillRect(ix, iy, iw, U);
+        g2d.fillRect(ix, iy, U, ih);
+        g2d.setColor(shadow);
+        g2d.fillRect(ix, iy + ih - U, iw, U);
+        g2d.fillRect(ix + iw - U, iy, U, ih);
 
+        // Pixel-font label, centred.
         int cell = primary ? 4 : 3;
         int charAdv = 6 * cell;
         int tw = label.length() * charAdv - cell;
-        int tx = r.x + (r.width - tw) / 2;
-        int ty = r.y + (r.height - 7 * cell) / 2;
+        int tx = x + (w - tw) / 2;
+        int ty = y + (h - 7 * cell) / 2;
         drawPixelText(g2d, label, tx, ty, cell, text, 0, false, 0, 0);
+
+        if (prevAA != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_ANTIALIASING, prevAA);
+        }
     }
 
     /** Update Log sub-view: a scrolling-feel change list with a Back button. */
