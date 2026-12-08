@@ -340,45 +340,133 @@ class KeyInput implements KeyListener {
 }
 
 /**
- * The walkable play area, expressed as a diamond (rotated square) whose vertices are the
- * map-pixel coordinates the art was designed around: top (952,412), right (1707,798),
- * bottom (943,1185) and left (181,797). Both the survivor and the zombies are kept inside
- * this boundary so nothing wanders off the lit arena into the surrounding darkness.
+ * The walkable play area, expressed as a convex quadrilateral whose four vertices are the
+ * independent map-pixel coordinates the art was designed around: left (178,797), top
+ * (958,434), right (1707,798) and bottom (943,1185) (listed clockwise). Both the survivor
+ * and the zombies are kept inside this boundary so nothing wanders off the lit arena into
+ * the surrounding darkness. Each vertex is stored on its own so adjusting one never shifts
+ * another.
  */
 final class Arena {
     private Arena() {
     }
 
-    /** Midpoint of the left/right vertices. */
-    static final float CX = (181f + 1707f) / 2f;   // 944.0
-    /** Midpoint of the top/bottom vertices. */
-    static final float CY = (412f + 1185f) / 2f;   // 798.5
-    /** Horizontal half-diagonal (centre → left/right vertex). */
-    static final float A = (1707f - 181f) / 2f;    // 763.0
-    /** Vertical half-diagonal (centre → top/bottom vertex). */
-    static final float B = (1185f - 412f) / 2f;    // 386.5
+    /** Vertex x-coordinates, clockwise starting at the left point. */
+    static final float[] VX = { 178f, 958f, 1707f, 943f };
+    /** Vertex y-coordinates, clockwise starting at the left point. */
+    static final float[] VY = { 797f, 434f, 798f, 1185f };
+    static final int N = VX.length;
 
     /**
-     * Clamps a sprite centre so the sprite (of half-size {@code inset}) stays within the
-     * diamond. Points already inside are returned unchanged; outside points are projected
-     * radially onto the boundary of a diamond shrunk by {@code inset} on each axis.
+     * Clamps a sprite centre so the sprite (of half-size {@code inset}) stays inside the
+     * arena. The play area is inset by {@code inset} along every edge (so the silhouette,
+     * not just the centre, respects the line); points already inside the inset polygon are
+     * returned unchanged, and outside points are projected onto its nearest edge.
      */
     static void clamp(float[] xy, float inset) {
-        float ax = A - inset;
-        float by = B - inset;
-        if (ax < 1f) {
-            ax = 1f;
+        // Inward unit normal of each edge (V[i] -> V[i+1]), chosen to point to the centroid.
+        float cx = 0f;
+        float cy = 0f;
+        for (int i = 0; i < N; i++) {
+            cx += VX[i];
+            cy += VY[i];
         }
-        if (by < 1f) {
-            by = 1f;
+        cx /= N;
+        cy /= N;
+        float[] nx = new float[N];
+        float[] ny = new float[N];
+        for (int i = 0; i < N; i++) {
+            int j = (i + 1) % N;
+            float ex = VX[j] - VX[i];
+            float ey = VY[j] - VY[i];
+            float len = (float) Math.hypot(ex, ey);
+            if (len < 1e-6f) {
+                len = 1e-6f;
+            }
+            float ox = -ey / len;
+            float oy = ex / len;
+            float mx = (VX[i] + VX[j]) * 0.5f;
+            float my = (VY[i] + VY[j]) * 0.5f;
+            if (ox * (cx - mx) + oy * (cy - my) < 0f) {
+                ox = -ox;
+                oy = -oy;
+            }
+            nx[i] = ox;
+            ny[i] = oy;
         }
-        float dx = xy[0] - CX;
-        float dy = xy[1] - CY;
-        float s = Math.abs(dx) / ax + Math.abs(dy) / by;
-        if (s > 1f) {
-            xy[0] = CX + dx / s;
-            xy[1] = CY + dy / s;
+        // Inner polygon vertex i = intersection of the two inset edge-lines meeting at V[i].
+        float[] ix = new float[N];
+        float[] iy = new float[N];
+        for (int i = 0; i < N; i++) {
+            int p = (i - 1 + N) % N;
+            float a1 = nx[p];
+            float b1 = ny[p];
+            float c1 = inset + a1 * VX[p] + b1 * VY[p];
+            float a2 = nx[i];
+            float b2 = ny[i];
+            float c2 = inset + a2 * VX[i] + b2 * VY[i];
+            float det = a1 * b2 - a2 * b1;
+            if (Math.abs(det) < 1e-6f) {
+                ix[i] = VX[i];
+                iy[i] = VY[i];
+            } else {
+                ix[i] = (c1 * b2 - c2 * b1) / det;
+                iy[i] = (a1 * c2 - a2 * c1) / det;
+            }
         }
+        if (insideConvex(ix, iy, xy[0], xy[1])) {
+            return;
+        }
+        // Project onto the nearest edge of the inset polygon.
+        float bestD = Float.MAX_VALUE;
+        float bx = xy[0];
+        float by = xy[1];
+        for (int i = 0; i < N; i++) {
+            int j = (i + 1) % N;
+            float ax = ix[i];
+            float ay = iy[i];
+            float dx = ix[j] - ax;
+            float dy = iy[j] - ay;
+            float segLen2 = dx * dx + dy * dy;
+            float t = segLen2 > 1e-6f
+                    ? ((xy[0] - ax) * dx + (xy[1] - ay) * dy) / segLen2
+                    : 0f;
+            if (t < 0f) {
+                t = 0f;
+            } else if (t > 1f) {
+                t = 1f;
+            }
+            float px = ax + t * dx;
+            float py = ay + t * dy;
+            float d = (px - xy[0]) * (px - xy[0]) + (py - xy[1]) * (py - xy[1]);
+            if (d < bestD) {
+                bestD = d;
+                bx = px;
+                by = py;
+            }
+        }
+        xy[0] = bx;
+        xy[1] = by;
+    }
+
+    /** True if (px,py) lies inside the convex polygon given in consistent winding order. */
+    private static boolean insideConvex(float[] xs, float[] ys, float px, float py) {
+        boolean pos = false;
+        boolean neg = false;
+        int m = xs.length;
+        for (int i = 0; i < m; i++) {
+            int j = (i + 1) % m;
+            float cross = (xs[j] - xs[i]) * (py - ys[i]) - (ys[j] - ys[i]) * (px - xs[i]);
+            if (cross > 0f) {
+                pos = true;
+            } else if (cross < 0f) {
+                neg = true;
+            }
+            if (pos && neg) {
+                return false;
+            }
+        }
+        return true;
     }
 }
 
@@ -3115,6 +3203,36 @@ class GamePanel extends JPanel implements Runnable {
         paintHealthSparkle(g2d);
         // Coin pickups lie on the floor: drawn over the scene, under the FX/HUD.
         drawCoins(g2d);
+        // The walkable arena's boundary line (world-space, so it tracks the camera).
+        paintArenaBorder(g2d);
+    }
+
+    /**
+     * Strokes the {@link Arena} boundary as a faint, glowing line in world space so the
+     * player can see the edge of the walkable region. Maps each arena vertex through the
+     * current camera transform (screen = offset + map * scale) before drawing.
+     */
+    private void paintArenaBorder(Graphics2D g2d) {
+        int n = Arena.N;
+        int[] sx = new int[n];
+        int[] sy = new int[n];
+        for (int i = 0; i < n; i++) {
+            sx[i] = offsetX + (int) Math.round(Arena.VX[i] * scale);
+            sy[i] = offsetY + (int) Math.round(Arena.VY[i] * scale);
+        }
+        Object prevAA = g2d.getRenderingHint(RenderingHints.KEY_ANTIALIASING);
+        g2d.setRenderingHint(RenderingHints.KEY_ANTIALIASING,
+                RenderingHints.VALUE_ANTIALIAS_ON);
+        // Soft outer glow then a crisp inner line, both cool-blue to read as a force edge.
+        g2d.setColor(new java.awt.Color(90, 200, 255, 60));
+        g2d.setStroke(new java.awt.BasicStroke(Math.max(3f, 6f * (float) scale)));
+        g2d.drawPolygon(sx, sy, n);
+        g2d.setColor(new java.awt.Color(150, 230, 255, 150));
+        g2d.setStroke(new java.awt.BasicStroke(Math.max(1f, 2f * (float) scale)));
+        g2d.drawPolygon(sx, sy, n);
+        if (prevAA != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_ANTIALIASING, prevAA);
+        }
     }
 
     /**
