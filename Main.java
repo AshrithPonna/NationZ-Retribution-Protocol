@@ -249,6 +249,22 @@ class KeyInput implements KeyListener {
     private final Set<Integer> pressed = new HashSet<>();
 
     /**
+     * While true the input layer reports neutral: no movement, blocking, or attack,
+     * regardless of which keys are physically held. Used to lock player control during
+     * the intro cinematic; {@link #setLocked(boolean)} clears held keys when unlocking.
+     */
+    private volatile boolean locked = false;
+
+    /** Enables/disables player control; on unlock any stale held keys are cleared. */
+    public void setLocked(boolean value) {
+        locked = value;
+        if (!value) {
+            pressed.clear();
+            attackQueued = false;
+        }
+    }
+
+    /**
      * Latched flag set when the attack key (E) is pressed. The game loop consumes it
      * once per press via {@link #consumeAttack()} so holding E does not auto-repeat.
      */
@@ -273,7 +289,7 @@ class KeyInput implements KeyListener {
     }
 
     public boolean isDown(int keyCode) {
-        return pressed.contains(keyCode);
+        return !locked && pressed.contains(keyCode);
     }
 
     /** Unit-ish movement vector from held keys: x = right+, y = down+. */
@@ -309,6 +325,10 @@ class KeyInput implements KeyListener {
      * request. Drives the player's attack trigger from the game loop.
      */
     public boolean consumeAttack() {
+        if (locked) {
+            attackQueued = false;
+            return false;
+        }
         boolean a = attackQueued;
         attackQueued = false;
         return a;
@@ -1087,6 +1107,15 @@ class Enemy {
     private int flashMillis = 0;
     private static final int FLASH_DURATION = 180;
 
+    /**
+     * Parry knockback velocity (map px/s). A successful parry shoves the zombie away
+     * from the player; the velocity is exponentially damped each frame in
+     * {@link #update(long, Player, int, int)} so the push slides then settles.
+     */
+    private float knockVx = 0f;
+    private float knockVy = 0f;
+    private static final float PARRY_PUSH_SPEED = 420f;
+
     /** Maximum and current zombie health. A melee swing takes 2; the zombie starts full. */
     public static final int MAX_HEALTH = 25;
     private int health = MAX_HEALTH;
@@ -1223,15 +1252,32 @@ class Enemy {
     /**
      * A successful player parry: the zombie's landed swing is deflected so cleanly that
      * it is knocked off-balance into its stagger (HIT) pose with an extended red flash,
-     * giving the player a free punish window. No health is lost by the player, and the
-     * zombie takes no damage from the parry itself.
+     * giving the player a free punish window. The zombie is also shoved backward away
+     * from the player (see {@code knockVx}/{@code knockVy}) so the parry visibly pushes
+     * it back a step. No health is lost by the player, and the zombie takes no damage
+     * from the parry itself.
+     *
+     * @param sourceX world x the parry came from (player centre), used for push direction
+     * @param sourceY world y the parry came from
      */
-    public void parryStagger() {
+    public void parryStagger(float sourceX, float sourceY) {
         if (state == State.DEATH) {
             return;
         }
         state = State.HIT;
         flashMillis = FLASH_DURATION * 2; // lingering flash sells the long stagger
+        // Knock the zombie directly away from the player who parried it.
+        float kdx = x - sourceX;
+        float kdy = y - sourceY;
+        float klen = (float) Math.sqrt(kdx * kdx + kdy * kdy);
+        if (klen < 1e-3f) {
+            kdx = facingLeft ? -1f : 1f;
+            kdy = 0f;
+            klen = 1f;
+        }
+        knockVx = (kdx / klen) * PARRY_PUSH_SPEED;
+        knockVy = (kdy / klen) * PARRY_PUSH_SPEED;
+        facingLeft = sourceX < x; // keep glaring at the player while staggering
         Animation h = facingLeft ? hitLeft : hitRight;
         h.reset();
     }
@@ -1349,6 +1395,24 @@ class Enemy {
             flashMillis -= (int) deltaMillis;
         }
         updateBlood(deltaMillis);
+
+        // Parry knockback: slide the zombie backward, damping quickly (runs in every
+        // live state so the push reads even while the stagger animation plays).
+        if (state != State.DEATH && (knockVx != 0f || knockVy != 0f)) {
+            float kdt = deltaMillis / 1000f;
+            x += knockVx * kdt;
+            y += knockVy * kdt;
+            float damp = (float) Math.pow(0.0025, kdt); // ~0.9 per frame at 60fps
+            knockVx *= damp;
+            knockVy *= damp;
+            if (Math.abs(knockVx) < 4f && Math.abs(knockVy) < 4f) {
+                knockVx = 0f;
+                knockVy = 0f;
+            }
+            int half = spriteDrawSize / 2;
+            x = Math.max(half, Math.min(worldWidth - half, x));
+            y = Math.max(half, Math.min(worldHeight - half, y));
+        }
 
         if (state == State.DEATH) {
             Animation d = facingLeft ? deathLeft : deathRight;
@@ -1829,10 +1893,16 @@ class GamePanel extends JPanel implements Runnable {
      */
     private BufferedImage dialoguePortrait;
     private static final String[][] DIALOGUE_LINES = {
-            {"SURVIVOR", "NATIONZ UPLINK ESTABLISHED."},
-            {"DR. VOSS", "SURVIVOR, THE HORDE IS BREACHING THE SAFEHOUSE."},
-            {"DR. VOSS", "CLEAR THE FLOOR. I'LL TRACK YOUR PROGRESS."},
-            {"SURVIVOR", "KILL ZOMBIES, COLLECT COINS. GOOD LUCK."},
+            {"SURVIVOR", "..."},
+            {"SURVIVOR", "Huh, where am I?"},
+            {"???", "Here arrives our hero, the last hope of humanity."},
+            {"SURVIVOR", "Who are you?"},
+            {"???", "In time...you'll see. "},
+            {"SURVIVOR", "I don't know what you're talking about-"},
+            {"ZOMBIE", "*Roars*"},
+            {"SURVIVOR", "WHAT IS THAT??"},
+            {"???", "Your downfall, now the game begins..."},
+            {"???", "You'll figure it out."},
     };
     private volatile boolean dialogueTriggered = false;
     private volatile boolean dialogueActive = false;
@@ -1840,10 +1910,46 @@ class GamePanel extends JPanel implements Runnable {
     private long panelUptimeMillis = 0;     // loop-thread only
     private int dialogueLineMillis = 0;     // loop-thread only (typewriter reveal)
     private long dialogueWaveMillis = 0;    // loop-thread only (wave phase)
-    private static final int DIALOGUE_TRIGGER_MS = 5000;
+    private static final int DIALOGUE_TRIGGER_MS = 2000;  // delay before the first prompt appears
     private static final int DIALOGUE_CELL = 3;       // screen px per pixel-font pixel
     private static final int DIALOGUE_CHAR_MS = 26;   // ms revealed per dialogue character
     private static final int DIALOGUE_WAVE_MS = 1100; // duration of the one-shot wave wobble
+
+    /**
+     * Intro-cinematic gating. The dialogue auto-plays (no clicking) starting
+     * {@link #DIALOGUE_TRIGGER_MS} after load. A single zombie is released
+     * {@link #INTRO_ZOMBIE_DELAY_MS} after the first prompt and the survivor portrait is
+     * hidden for the duration of that beat. Gameplay begins IMMEDIATELY after the last
+     * dialogue line ({@link #INTRO_GRACE_MS} is 0): control unlocks and the rest of the
+     * respawn wave drops in while the camera eases back out to the wide play view. All
+     * state is single-writer on the loop thread except {@code controlsEnabled}, which
+     * the input layer also reads.
+     */
+    private volatile boolean controlsEnabled = false;
+    private boolean introZombieSpawned = false;   // loop-thread only
+    private boolean waveReleased = false;         // loop-thread only
+    private int introGraceMillis = -1;            // loop-thread only (-1 = not started)
+    private static final int INTRO_ZOMBIE_DELAY_MS = 2000; // after first prompt
+    private static final int INTRO_GRACE_MS = 0;           // game starts right after the last line
+    private static final int DIALOGUE_HOLD_MS = 2400;      // linger after a line is revealed
+
+    /**
+     * Cinematic camera. The world transform is the fit-to-panel scale multiplied by
+     * {@code camZoom} and re-centred on the focus point ({@code camX}, {@code camY}
+     * in map px). During the intro the camera zooms in on the survivor, slides over
+     * to the zombie the moment it spawns, returns to the survivor when they next
+     * speak, and zooms back out to the normal fit view the instant play begins.
+     * Targets are stepped toward exponentially each frame ({@link #CAM_EASE_RATE})
+     * so every switch eases smoothly in and out instead of snapping. {@code
+     * introFocus}: 0 = wide/neutral, 1 = follow the player, 2 = hold on the intro
+     * zombie. Loop-thread writes, paint reads, hence {@code volatile}.
+     */
+    private static final double CAM_INTRO_ZOOM = 2.4;
+    private static final double CAM_EASE_RATE = 4.0; // higher = snappier moves
+    private volatile double camZoom = 1.0;
+    private volatile double camX = 0.0;
+    private volatile double camY = 0.0;
+    private int introFocus = 0;                     // loop-thread only
 
     public GamePanel(String mapPath, Player player) {
         this(mapPath, new Dimension(1100, 850), player, null);
@@ -1860,6 +1966,11 @@ class GamePanel extends JPanel implements Runnable {
     public GamePanel(String mapPath, Dimension displaySize, Player player, Enemy enemy) {
         this.mapImage = loadMap(mapPath);
         this.player = player;
+        // Camera starts framed on the whole map (zoom 1, centred).
+        if (mapImage != null) {
+            camX = mapImage.getWidth() / 2.0;
+            camY = mapImage.getHeight() / 2.0;
+        }
         // Legacy single-enemy path: wrap it in a one-slot array. The multi-spawn
         // setup is wired through setRespawnEnemy(...) which overwrites these.
         if (enemy != null) {
@@ -1874,11 +1985,13 @@ class GamePanel extends JPanel implements Runnable {
         setFocusable(true);
         addKeyListener(input);
         setFocusTraversalKeysEnabled(false);
+        // Player control stays locked until the intro cinematic finishes.
+        input.setLocked(true);
         addMouseListener(new MouseAdapter() {
             @Override
             public void mousePressed(MouseEvent e) {
                 requestFocusInWindow();
-                advanceDialogue();
+                // Dialogue now auto-advances on a timer, so clicking only grabs focus.
             }
         });
 
@@ -2009,6 +2122,36 @@ class GamePanel extends JPanel implements Runnable {
             deathOverlayMillis = deathOverlayMillis == 0 ? 1 : deathOverlayMillis + (int) deltaMillis;
         }
         updateDialogue(deltaMillis);
+        updateCamera(deltaMillis);
+    }
+
+    /**
+     * Eases the cinematic camera toward its current target every frame. Exponential
+     * approach (frame-rate independent) gives a smooth accelerate-out / settle-in move
+     * for both zoom level and focus point, so camera switches read as animated pans
+     * rather than hard cuts.
+     */
+    private void updateCamera(long deltaMillis) {
+        double targetZoom = 1.0;
+        double targetX = mapImage != null ? mapImage.getWidth() / 2.0 : 0.0;
+        double targetY = mapImage != null ? mapImage.getHeight() / 2.0 : 0.0;
+        if (introFocus == 1 && player != null) {
+            targetZoom = CAM_INTRO_ZOOM;
+            targetX = player.getX();
+            targetY = player.getY();
+        } else if (introFocus == 2) {
+            targetZoom = CAM_INTRO_ZOOM;
+            // Hold on the intro zombie's spawn point (falls back to the map centre
+            // if the multi-spawn wiring hasn't armed any points).
+            if (enemySpawns.length > 0) {
+                targetX = enemySpawns[0][0];
+                targetY = enemySpawns[0][1];
+            }
+        }
+        double k = 1.0 - Math.exp(-CAM_EASE_RATE * (deltaMillis / 1000.0));
+        camZoom += (targetZoom - camZoom) * k;
+        camX += (targetX - camX) * k;
+        camY += (targetY - camY) * k;
     }
 
     private BufferedImage loadMap(String path) {
@@ -2108,25 +2251,30 @@ class GamePanel extends JPanel implements Runnable {
             long deltaMillis = deltaNanos / 1_000_000L;
 
             if (mapImage != null && player != null) {
+                // The player always ticks (so the idle animation breathes); control is
+                // gated inside KeyInput, which reports neutral while the intro locks it.
                 player.update(deltaMillis, input, mapImage.getWidth(), mapImage.getHeight());
-                // Update every live zombie. A zombie that has fully vanished drops its
-                // coin, frees its slot, and starts that slot's independent respawn timer.
-                for (int i = 0; i < enemySlots.length; i++) {
-                    Enemy e = enemySlots[i];
-                    if (e == null) {
-                        continue;
+                // Zombies, coins and combat only run once the player has taken control.
+                if (controlsEnabled) {
+                    // Update every live zombie. A zombie that has fully vanished drops its
+                    // coin, frees its slot, and starts that slot's independent respawn timer.
+                    for (int i = 0; i < enemySlots.length; i++) {
+                        Enemy e = enemySlots[i];
+                        if (e == null) {
+                            continue;
+                        }
+                        e.update(deltaMillis, player, mapImage.getWidth(), mapImage.getHeight());
+                        if (e.isGone()) {
+                            coins.add(new CoinPickup(e.getX(), e.getY()));
+                            enemySlots[i] = null;
+                            respawnTimers[i] = ENEMY_RESPAWN_DELAY;
+                        }
                     }
-                    e.update(deltaMillis, player, mapImage.getWidth(), mapImage.getHeight());
-                    if (e.isGone()) {
-                        coins.add(new CoinPickup(e.getX(), e.getY()));
-                        enemySlots[i] = null;
-                        respawnTimers[i] = ENEMY_RESPAWN_DELAY;
-                    }
+                    resolveMelee();
+                    resolveBlock();
+                    updateCoins(deltaMillis);
+                    updateEnemyRespawn(deltaMillis);
                 }
-                resolveMelee();
-                resolveBlock();
-                updateCoins(deltaMillis);
-                updateEnemyRespawn(deltaMillis);
                 tickOverlays(deltaMillis);
             }
             repaint();
@@ -2346,9 +2494,10 @@ class GamePanel extends JPanel implements Runnable {
             float impactX = player.getX() + dx * 0.6f;
             float impactY = player.getY() + dy * 0.6f;
             if (player.isBlocking() && player.isInParryWindow()) {
-                // Perfectly-timed parry: flashy star + stagger the zombie (no damage).
+                // Perfectly-timed parry: flashy star + stagger the zombie (no damage),
+                // shoving it backward away from the player.
                 player.triggerParryFx(impactX, impactY);
-                enemy.parryStagger();
+                enemy.parryStagger(player.getX(), player.getY());
             } else if (player.isBlocking()) {
                 // Normal block: deflect with a silver ring, push the zombie back.
                 player.triggerBlockFx(impactX, impactY);
@@ -2378,8 +2527,13 @@ class GamePanel extends JPanel implements Runnable {
             return;
         }
         Graphics2D g2d = (Graphics2D) g.create();
-        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
-                RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        // While the cinematic camera is zoomed in, scale with NEAREST_NEIGHBOR so the
+        // pixel-art map and sprites stay crisp and blocky instead of blurring; when at
+        // (or near) the fit-to-panel view, keep smooth BILINEAR downscaling.
+        Object interpHint = camZoom > 1.02
+                ? RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR
+                : RenderingHints.VALUE_INTERPOLATION_BILINEAR;
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, interpHint);
         g2d.setRenderingHint(RenderingHints.KEY_RENDERING,
                 RenderingHints.VALUE_RENDER_QUALITY);
 
@@ -2388,12 +2542,23 @@ class GamePanel extends JPanel implements Runnable {
         int imgW = mapImage.getWidth();
         int imgH = mapImage.getHeight();
 
-        // Scale to fit while preserving aspect ratio, then center.
-        scale = Math.min((double) panelW / imgW, (double) panelH / imgH);
+        // Base transform: scale to fit while preserving aspect ratio. The cinematic
+        // camera multiplies that by camZoom and re-centres the view on (camX, camY),
+        // clamping the focus so a zoomed-in view never scrolls past the map edges.
+        double fitScale = Math.min((double) panelW / imgW, (double) panelH / imgH);
+        scale = fitScale * camZoom;
         int drawW = (int) Math.round(imgW * scale);
         int drawH = (int) Math.round(imgH * scale);
-        offsetX = (panelW - drawW) / 2;
-        offsetY = (panelH - drawH) / 2;
+        double viewW = panelW / scale;
+        double viewH = panelH / scale;
+        double cx = viewW < imgW
+                ? Math.max(viewW / 2, Math.min(imgW - viewW / 2, camX))
+                : imgW / 2.0;
+        double cy = viewH < imgH
+                ? Math.max(viewH / 2, Math.min(imgH - viewH / 2, camY))
+                : imgH / 2.0;
+        offsetX = (int) Math.round(panelW / 2.0 - cx * scale);
+        offsetY = (int) Math.round(panelH / 2.0 - cy * scale);
 
         g2d.drawImage(mapImage, offsetX, offsetY, drawW, drawH, null);
         // Draw zombies that are NOT mid-swing first (behind the player), then the
@@ -2522,10 +2687,11 @@ class GamePanel extends JPanel implements Runnable {
         this.enemySpawns = spawns;
         this.enemySlots = new Enemy[spawns.length];
         this.respawnTimers = new int[spawns.length];
-        // Spawn one zombie at every point immediately (all slots active from frame 1).
+        // Deferred by design: the intro cinematic populates these. One zombie is dropped
+        // in on the ZOMBIE line (spawnIntroZombie) and the rest of the wave releases when
+        // the player takes control (releaseEnemyWave). Slots start empty (-2 = armed, empty).
         for (int i = 0; i < spawns.length; i++) {
-            enemySlots[i] = new Enemy(sheet, spawns[i][0], spawns[i][1]);
-            respawnTimers[i] = -1; // -1 marks a live zombie occupying the slot
+            respawnTimers[i] = -2;
         }
     }
 
@@ -2683,7 +2849,15 @@ class GamePanel extends JPanel implements Runnable {
         }
     }
 
-    /** Drives the intro delay and the per-line typewriter/wave clocks (loop thread). */
+    /**
+     * Drives the intro cinematic on the loop thread: starts the auto-advancing dialogue
+     * after {@link #DIALOGUE_TRIGGER_MS}, spawns a single zombie when the ZOMBIE line has
+     * been on screen for {@link #INTRO_ZOMBIE_DELAY_MS}, and unlocks player control (and
+     * releases the full respawn wave) the moment the last line finishes, so the game
+     * begins immediately after the dialogue. Also steers the cinematic camera: it holds
+     * on the survivor while they (or {@code ???}) speak and slides over to the zombie
+     * once that one spawns.
+     */
     private void updateDialogue(long deltaMillis) {
         panelUptimeMillis += deltaMillis;
         dialogueWaveMillis += deltaMillis;
@@ -2695,7 +2869,65 @@ class GamePanel extends JPanel implements Runnable {
         }
         if (dialogueActive) {
             dialogueLineMillis += (int) deltaMillis;
+            String speaker = DIALOGUE_LINES[dialogueIndex][0];
+            String line = DIALOGUE_LINES[dialogueIndex][1];
+
+            // Release one zombie a short beat into the ZOMBIE line (needs the sheet).
+            if (!introZombieSpawned && speaker.equals("ZOMBIE")
+                    && dialogueLineMillis >= INTRO_ZOMBIE_DELAY_MS && enemySheet != null) {
+                spawnIntroZombie();
+            }
+
+            // Cinematic focus: pan to the zombie for its beat (only once it actually
+            // exists), otherwise stay zoomed in on the survivor.
+            introFocus = (speaker.equals("ZOMBIE") && introZombieSpawned) ? 2 : 1;
+
+            // Hold each line until fully revealed + a beat; the ZOMBIE line lingers long
+            // enough for its delayed spawn and camera pan to play out before advancing.
+            int threshold = line.length() * DIALOGUE_CHAR_MS + DIALOGUE_HOLD_MS;
+            if (speaker.equals("ZOMBIE")) {
+                threshold = Math.max(threshold, INTRO_ZOMBIE_DELAY_MS + 1800);
+            }
+            if (dialogueLineMillis >= threshold) {
+                dialogueIndex++;
+                dialogueLineMillis = 0;
+                if (dialogueIndex >= DIALOGUE_LINES.length) {
+                    dialogueActive = false;
+                    introGraceMillis = INTRO_GRACE_MS; // 0 = start play right now
+                }
+            }
+        } else if (!controlsEnabled && dialogueTriggered && introGraceMillis >= 0) {
+            introGraceMillis -= (int) deltaMillis;
+            if (introGraceMillis <= 0) {
+                controlsEnabled = true;
+                input.setLocked(false);
+                releaseEnemyWave();
+                introFocus = 0; // zoom back out to the normal wide play view
+            }
         }
+    }
+
+    /** Drops a single zombie at the first spawn point for the intro beat. */
+    private void spawnIntroZombie() {
+        if (enemySlots.length > 0 && enemySlots[0] == null) {
+            enemySlots[0] = new Enemy(enemySheet, enemySpawns[0][0], enemySpawns[0][1]);
+            respawnTimers[0] = -1;
+        }
+        introZombieSpawned = true;
+    }
+
+    /** Fills every still-empty spawn point so the full wave is active once play begins. */
+    private void releaseEnemyWave() {
+        if (enemySheet == null || waveReleased) {
+            return;
+        }
+        for (int i = 0; i < enemySlots.length; i++) {
+            if (enemySlots[i] == null) {
+                enemySlots[i] = new Enemy(enemySheet, enemySpawns[i][0], enemySpawns[i][1]);
+                respawnTimers[i] = -1;
+            }
+        }
+        waveReleased = true;
     }
 
     /**
@@ -2728,7 +2960,8 @@ class GamePanel extends JPanel implements Runnable {
 
         // Portrait drawn as a transparent sprite (no frame box), centred on map pixel
         // (960, 1327) and transformed to screen with the same scale/offset as the world.
-        if (dialoguePortrait != null) {
+        // Hidden while ??? / ZOMBIE lines are on screen (only the survivor shows a portrait).
+        if (dialoguePortrait != null && speaker.equals("SURVIVOR")) {
             Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
             g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
                     RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
@@ -2743,7 +2976,7 @@ class GamePanel extends JPanel implements Runnable {
         }
 
         // Speaker name, centred above the text. SURVIVOR (and DR. VOSS) read blue.
-        java.awt.Color nameColor = (speaker.equals("DR. VOSS") || speaker.equals("SURVIVOR"))
+        java.awt.Color nameColor = (speaker.equals("???") || speaker.equals("SURVIVOR"))
                 ? new java.awt.Color(120, 210, 255)
                 : new java.awt.Color(150, 255, 150);
         int nameTop = blockTop + portraitH + gapImageName;
