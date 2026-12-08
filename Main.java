@@ -1992,6 +1992,57 @@ class GamePanel extends JPanel implements Runnable {
             {"???", "Your downfall, now the game begins..."},
             {"???", "You'll figure it out."},
     };
+
+    /**
+     * Death→reanimate dialogue, spoken by the {@code ???} narrator. The exact wording is
+     * required by design; the heart minigame begins right after the last line.
+     */
+    private static final String[][] DEATH_LINES = {
+            {"???", "Oh, no, no, no, your journey isn't over yet."},
+            {"???", "This is just the beginning, my friend!"},
+            {"???", "Click the heart to reanimate."},
+    };
+    /** Spoken once the heart minigame succeeds, just before the survivor flickers back. */
+    private static final String[][] RETURN_LINES = {
+            {"???", "Welcome back, we missed you."},
+    };
+
+    /**
+     * The dialogue currently being painted/advanced. Defaults to the intro {@link
+     * #DIALOGUE_LINES}; the death sequence swaps in {@link #DEATH_LINES}/{@link
+     * #RETURN_LINES} so both flows reuse the same typewriter renderer.
+     */
+    private volatile String[][] dialogueScript = DIALOGUE_LINES;
+
+    // ---- Death → reanimate state machine ----
+    /**
+     * Where the player is in the death→reanimate flow. {@code NONE} = normal play. On
+     * death the red wash + narrator dialogue plays (DIALOGUE), then the heart minigame
+     * (MINIGAME), then a short "welcome back" beat (RETURN), then a 2s window where the
+     * survivor flickers and the zombies are frozen (RESUME) before control returns.
+     */
+    private enum DeathPhase { NONE, DIALOGUE, MINIGAME, RETURN, RESUME }
+    private volatile DeathPhase deathPhase = DeathPhase.NONE;
+    private int deathPhaseMillis = 0;         // loop-thread only (current phase clock)
+    private int deathWashMillis = 0;          // loop-thread only (red wash fade-in)
+    private float heartFill = 0f;             // loop-thread only (0..1 blood meter)
+    private float deathLineElapsed = 0f;      // loop-thread only (auto-advance clock)
+    /** Heart click-target, recomputed each paint so the loop-thread click can hit-test it. */
+    private volatile java.awt.Rectangle heartClickRect = new java.awt.Rectangle();
+    /** SKIP button shown during the intro dialogue cinematic; EDT-paint writes, click reads. */
+    private volatile java.awt.Rectangle skipButtonRect = new java.awt.Rectangle();
+    /** Health restored to the survivor when they reanimate. */
+    private static final int REVIVE_HEALTH = 60;
+    /** Per-frame drain (fraction/sec) of the heart blood meter while the player idles. */
+    private static final float HEART_DRAIN_PER_SEC = 0.22f;
+    /** Blood added per heart click (fraction). */
+    private static final float HEART_CLICK_GAIN = 0.09f;
+    /** How long the reanimation hold must be sustained before success (ms). */
+    private static final int HEART_SUCCESS_HOLD_MS = 450;
+    private int heartHoldMillis = 0;          // loop-thread only (time meter has stayed full)
+    private static final int RESUME_FREEZE_MS = 2000; // zombies frozen / flicker duration
+    private static final int DEATH_LINE_HOLD_MS = 2400; // linger after a death line reveals
+
     private volatile boolean dialogueTriggered = false;
     private volatile boolean dialogueActive = false;
     private volatile int dialogueIndex = 0;
