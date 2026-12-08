@@ -2362,6 +2362,12 @@ class GamePanel extends JPanel implements Runnable {
     private volatile boolean controlsEnabled = false;
     private boolean introZombieSpawned = false;   // loop-thread only
     private boolean waveReleased = false;         // loop-thread only
+    /** True once the Wave One finale has run (guards re-triggering it from the clock). */
+    private boolean waveOneFinished = false;      // loop-thread only
+    /** True once the Wave Two witch has been released (so it spawns exactly once). */
+    private boolean witchSpawned = false;         // loop-thread only
+    /** Index into {@link #enemySpawns} of the left spawn point used by the witch. */
+    private static final int WITCH_SPAWN_INDEX = 2; // {250,250}: leftmost point
     private int introGraceMillis = -1;            // loop-thread only (-1 = not started)
     private static final int INTRO_ZOMBIE_DELAY_MS = 2000; // after first prompt
     private static final int INTRO_GRACE_MS = 0;           // game starts right after the last line
@@ -2441,6 +2447,7 @@ class GamePanel extends JPanel implements Runnable {
      */
     private volatile boolean scriptedDialogue = false;
     private Runnable scriptedDialogueOnComplete;        // loop-thread only
+    private String[][] scriptedScript;                  // loop-thread only (current cutscene)
 
     /**
      * Title-screen state machine. The game boots into {@link GameState#TITLE}: an 8-bit
@@ -2573,7 +2580,21 @@ class GamePanel extends JPanel implements Runnable {
         loadCommunicationFrames();
         loadRespawnFrames();
         loadBunnyFrames();
+        loadWitchSheet();
         player.loadParryFrames(Main.SPRITE_DIR + "/ParryAsset.png", 8, 2);
+    }
+
+    /**
+     * Best-effort load of the witch sprite sheet ({@code WitchAsset.png}, 32x32 tiles in a
+     * single row laid out exactly like {@code zombie.png}). If missing, {@link #witchSheet}
+     * stays null and no witch spawns.
+     */
+    private void loadWitchSheet() {
+        try {
+            witchSheet = SpriteSheet.load(Main.SPRITE_DIR + "/WitchAsset.png", 32, 32);
+        } catch (RuntimeException e) {
+            System.err.println("Witch sheet not loaded: " + e.getMessage());
+        }
     }
 
     /**
@@ -2805,7 +2826,12 @@ class GamePanel extends JPanel implements Runnable {
         } else if (deathPhase != DeathPhase.NONE) {
             updateDeathSequence(deltaMillis);
         }
-        updateDialogue(deltaMillis);
+        if (scriptedDialogue) {
+            // A narrator/witch cutscene owns the dialogue box; the intro runner defers to it.
+            updateScriptedDialogue(deltaMillis);
+        } else {
+            updateDialogue(deltaMillis);
+        }
         updateCamera(deltaMillis);
         updateWaveOverlay(deltaMillis);
         updateOverlaysFx(deltaMillis);
@@ -2857,11 +2883,17 @@ class GamePanel extends JPanel implements Runnable {
             return;
         }
         waveOverlayMillis += deltaMillis;
-        long total = WAVE_BANNER_MS + WAVE_COUNTDOWN_MS + WAVE_FADE_MS;
+        long total = WAVE_BANNER_MS + waveCountdownMs + WAVE_FADE_MS;
         if (waveOverlayMillis >= total) {
             waveOverlayActive = false;
             shakeX = 0;
             shakeY = 0;
+            // Wave One's timer running out: kill every zombie on the field (the overlay has
+            // just faded), then the ??? narrator speaks the intermission lines and Wave Two
+            // ("The Puppets") fires. Wave Two's timer end has no scripted follow yet.
+            if (waveNumber == 1 && deathPhase == DeathPhase.NONE) {
+                startWaveOneFinale();
+            }
             return;
         }
         // Impact shake: a hard jolt the instant the banner slams in, decaying over
@@ -3499,7 +3531,7 @@ class GamePanel extends JPanel implements Runnable {
                 int cell = WAVE_COUNT_CELL; // same font size as the countdown timer
                 int charAdv = 6 * cell;
                 int maxW = Math.min(panelW - 40, 900);
-                java.util.List<String> lines = wrapPixelText("Wave One: The Apocalypse", maxW, charAdv);
+                java.util.List<String> lines = wrapPixelText(waveBannerText, maxW, charAdv);
                 int lineH = 8 * cell;
                 // Anchor the banner to map pixel (939, 233), centred on it.
                 // offsetX/Y already include shakeX/shakeY so the banner rattles with
@@ -3520,16 +3552,23 @@ class GamePanel extends JPanel implements Runnable {
             }
         }
 
-        // ----- Countdown phase (45 s, one-shot wave, hourglass on the left) -----
+        // ----- Countdown phase (one-shot wave, hourglass on the left) -----
         long cd = t - WAVE_BANNER_MS;
-        if (cd >= 0 && cd <= WAVE_COUNTDOWN_MS + WAVE_FADE_MS) {
+        if (cd >= 0 && cd <= waveCountdownMs + WAVE_FADE_MS) {
             float a = Math.min(1f, cd / (float) WAVE_FADE_MS)
-                    * Math.min(1f, (WAVE_COUNTDOWN_MS + WAVE_FADE_MS - cd) / (float) WAVE_FADE_MS);
+                    * Math.min(1f, (waveCountdownMs + WAVE_FADE_MS - cd) / (float) WAVE_FADE_MS);
             if (a > 0f) {
                 int cell = WAVE_COUNT_CELL;
                 int charAdv = 6 * cell;
-                int remaining = (int) Math.max(0, Math.ceil((WAVE_COUNTDOWN_MS - cd) / 1000.0));
-                String txt = Integer.toString(remaining);
+                int remaining = (int) Math.max(0, Math.ceil((waveCountdownMs - cd) / 1000.0));
+                // Long waves (>= 1 min) read as M:SS (e.g. Wave Two's 1:30); shorter ones
+                // (Wave One's 45 s) stay as a plain second count.
+                String txt;
+                if (waveCountdownMs >= 60000) {
+                    txt = (remaining / 60) + ":" + String.format("%02d", remaining % 60);
+                } else {
+                    txt = Integer.toString(remaining);
+                }
                 int cdW = txt.length() * charAdv - cell;
                 int gap = 16;
                 int groupW = HOURGLASS_DRAW + gap + cdW;
@@ -4127,6 +4166,9 @@ class GamePanel extends JPanel implements Runnable {
         releaseEnemyWave();
         introFocus = 0; // zoom back out to the normal wide play view
         // Fire the "Wave One" title card + screen shake as the camera pulls out.
+        waveNumber = 1;
+        waveBannerText = "Wave One: The Apocalypse";
+        waveCountdownMs = WAVE_COUNTDOWN_MS;
         waveOverlayActive = true;
         waveOverlayMillis = 0;
     }
@@ -4293,6 +4335,109 @@ class GamePanel extends JPanel implements Runnable {
         waveSpawnTimerMillis = 0;
         waveSpawnCursor = opening % Math.max(1, enemySlots.length);
         waveReleased = true;
+    }
+
+    /**
+     * Wave One finale: the countdown just ran out (and the overlay has faded). Every
+     * zombie still on the field is put down (they play their death + vanish), then the
+     * {@code ???} narrator speaks the intermission lines. When those finish, {@link
+     * #beginWaveTwo} fires the "Wave Two: The Puppets" card. Idempotent via {@link
+     * #waveOneFinished} so the wave clock can never re-trigger it.
+     */
+    private void startWaveOneFinale() {
+        if (waveOneFinished) {
+            return;
+        }
+        waveOneFinished = true;
+        for (Enemy e : enemySlots) {
+            if (e != null) {
+                e.kill();
+            }
+        }
+        startScriptedDialogue(INTERMISSION_LINES, this::beginWaveTwo);
+    }
+
+    /**
+     * Launches Wave Two: re-arms the spawn director (so zombies keep dropping for the
+     * longer 1:30 window), fires the "Wave Two: The Puppets" banner + shake exactly like
+     * Wave One, then releases the single witch at the left spawn point with its screech.
+     */
+    private void beginWaveTwo() {
+        waveNumber = 2;
+        waveBannerText = "Wave Two: The Puppets";
+        waveCountdownMs = WAVE2_COUNTDOWN_MS;
+        waveOverlayActive = true;
+        waveOverlayMillis = 0;
+        // Re-arm the time-based director for the new wave's countdown window.
+        waveElapsedMillis = 0;
+        waveSpawnTimerMillis = WAVE_SPAWN_EVERY_MS;
+        waveSpawnCursor = 0;
+        waveReleased = true;
+        spawnWitchWithScreech();
+    }
+
+    /**
+     * Drops the single witch (a normal {@link Enemy} built from the witch sheet) at the
+     * left spawn point and plays its one-line {@code WITCH} "*Screeches*" beat. No-op if
+     * the sheet failed to load or a witch is already out ({@link #witchSpawned}).
+     */
+    private void spawnWitchWithScreech() {
+        if (witchSpawned || witchSheet == null || enemySlots.length == 0) {
+            return;
+        }
+        int idx = Math.min(WITCH_SPAWN_INDEX, enemySlots.length - 1);
+        if (enemySlots[idx] == null) {
+            enemySlots[idx] = new Enemy(witchSheet, enemySpawns[idx][0], enemySpawns[idx][1]);
+            respawnTimers[idx] = -1;
+        }
+        witchSpawned = true;
+        startScriptedDialogue(WITCH_SCREECH_LINES, null);
+    }
+
+    /**
+     * Begins a short, auto-advancing dialogue cutscene that borrows the death/reanimate
+     * typewriter renderer. While {@link #scriptedDialogue} is set, the intro {@link
+     * #updateDialogue} and the spawn director stand down so the field stays calm and the
+     * narrator/witch line reads clearly. {@code onComplete} runs after the last line fades.
+     */
+    private void startScriptedDialogue(String[][] script, Runnable onComplete) {
+        scriptedScript = script;
+        scriptedDialogueOnComplete = onComplete;
+        dialogueScript = script;
+        dialogueIndex = 0;
+        dialogueLineMillis = 0;
+        dialogueActive = true;
+        scriptedDialogue = true;
+    }
+
+    /**
+     * Advances a scripted cutscene line-by-line using the same reveal+hold timing as the
+     * death narrator. On the last line it clears the flag and runs {@link
+     * #scriptedDialogueOnComplete}. Assumes the loop thread has already advanced {@link
+     * #dialogueLineMillis}.
+     */
+    private void updateScriptedDialogue(long deltaMillis) {
+        dialogueLineMillis += (int) deltaMillis;
+        String[][] script = scriptedScript;
+        if (script == null) {
+            scriptedDialogue = false;
+            return;
+        }
+        String line = script[Math.min(dialogueIndex, script.length - 1)][1];
+        int threshold = line.length() * DIALOGUE_CHAR_MS + DEATH_LINE_HOLD_MS;
+        if (dialogueLineMillis >= threshold) {
+            dialogueIndex++;
+            dialogueLineMillis = 0;
+            if (dialogueIndex >= script.length) {
+                dialogueActive = false;
+                scriptedDialogue = false;
+                Runnable done = scriptedDialogueOnComplete;
+                scriptedDialogueOnComplete = null;
+                if (done != null) {
+                    done.run();
+                }
+            }
+        }
     }
 
     /**
