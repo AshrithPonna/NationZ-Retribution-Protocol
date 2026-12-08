@@ -2061,7 +2061,7 @@ class GamePanel extends JPanel implements Runnable {
     private volatile long transitionMillis = 0;
 
     // ---- Title pacing constants (ms) ----
-    private static final int BUNNY_FADE_IN_MS = 600;   // narrator fades in
+    private static final int BUNNY_FADE_IN_MS = 2200;  // narrator fades in (slow)
     private static final int BUNNY_WALK_MS = 5200;     // slow, menacing walk to centre
     private static final int TITLE_REVEAL_MS = 2600;   // logo typed/wave reveal window (slow)
     private static final int BTN_PLAY_AT_MS = 3800;    // Play fades in as the bunny nears centre
@@ -3463,19 +3463,28 @@ class GamePanel extends JPanel implements Runnable {
         int centerX = panelW / 2;
         int blockTop = (panelH - boxMargin) - contentH;
 
-        // Survivor portrait, drawn in SCREEN space as the top of the dialogue block so
+        // Speaker portrait, drawn in SCREEN space as the top of the dialogue block so
         // it stays glued to the text regardless of the cinematic camera zoom/pan (the
         // earlier world-space anchor scrolled off-screen once the camera closed in on
-        // the player). Only the survivor's lines show a portrait; ??? / ZOMBIE do not.
-        if (dialoguePortrait != null && speaker.equals("SURVIVOR")) {
+        // the player). The survivor shows the scientist sprite; the ??? narrator shows
+        // the bunny. ZOMBIE lines have no portrait.
+        BufferedImage portrait = null;
+        if (speaker.equals("SURVIVOR") && dialoguePortrait != null) {
+            portrait = dialoguePortrait;
+        } else if (speaker.equals("???") && !bunnyIdleFrames.isEmpty()) {
+            // Animate the narrator's idle loop so the bunny feels alive while it talks.
+            int fi = (int) ((dialogueLineMillis / BUNNY_FRAME_MS) % bunnyIdleFrames.size());
+            portrait = bunnyIdleFrames.get(Math.min(fi, bunnyIdleFrames.size() - 1));
+        }
+        if (portrait != null) {
             Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
             g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
                     RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
-            int pw = Math.round(portraitH * (dialoguePortrait.getWidth()
-                    / (float) dialoguePortrait.getHeight()));
+            int pw = Math.round(portraitH * (portrait.getWidth()
+                    / (float) portrait.getHeight()));
             int scx = centerX;
             int scy = blockTop + portraitH / 2;
-            g2d.drawImage(dialoguePortrait, scx - pw / 2, scy - portraitH / 2, pw, portraitH, null);
+            g2d.drawImage(portrait, scx - pw / 2, scy - portraitH / 2, pw, portraitH, null);
             if (prev != null) {
                 g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
             }
@@ -4052,99 +4061,8 @@ class GamePanel extends JPanel implements Runnable {
         t2.dispose();
         g2d.drawImage(tinted, bx, by, null);
 
-        // Realistic soft fog rolls across the upper third so the face stays hidden.
-        paintBunnyFog(g2d, bx, by, drawW, drawH, alpha);
-
         if (prev != null) {
             g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
-        }
-    }
-
-    /**
-     * Realistic fog over the bunny's face: several large, soft radial mist puffs (smooth
-     * gradient falloff, anti-aliased) drift horizontally and bob vertically over the upper
-     * third of the sprite. Layers of translucent grey-white accumulate where they overlap,
-     * so the face reads as veiled by volumetric smoke rather than a hard band. Scales its
-     * opacity with the bunny's fade-in alpha so it appears together with the sprite.
-     */
-    private void paintBunnyFog(Graphics2D g2d, int bx, int by, int drawW, int drawH,
-                               int bunnyAlpha) {
-        if (bunnyAlpha <= 0) {
-            return;
-        }
-        Object prevInterp = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
-        Object prevRender = g2d.getRenderingHint(RenderingHints.KEY_RENDERING);
-        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
-                RenderingHints.VALUE_INTERPOLATION_BILINEAR);
-        g2d.setRenderingHint(RenderingHints.KEY_RENDERING,
-                RenderingHints.VALUE_RENDER_QUALITY);
-
-        double tsec = titleMillis / 1000.0;
-        float ga = bunnyAlpha / 255f;
-        // Region to veil: the head/upper body, with a margin so puffs bleed off the edges.
-        int cx = bx + drawW / 2;
-        int cy = by + (int) (drawH * 0.20);
-        int rx = (int) (drawW * 1.15);
-        int ry = (int) (drawH * 0.42);
-
-        // Three drifting puff fields; each puff is a soft radial gradient. Overlaps deepen
-        // the fog, and the horizontal drift + per-puff phase keep it alive and organic.
-        int[][] puffs = {
-            // {baseOffX, offY, radius, speedX, phaseX}
-            {-rx, -ry / 3, ry, 22, 0},
-            {0,   -ry / 5, ry + 8, -17, 2},
-            {rx,  -ry / 4, ry - 4, 13, 4},
-            {-rx / 2, ry / 4, ry, -25, 1},
-            {rx / 2,  ry / 6, ry + 4, 19, 3},
-            {0, -ry / 2, ry - 10, -11, 5},
-        };
-        for (int[] p : puffs) {
-            double dx = Math.sin(tsec * 0.35 + p[4]) * (rx * 0.55) + p[0] * 0.18;
-            double dy = Math.cos(tsec * 0.28 + p[4] * 1.3) * (ry * 0.35) + p[1] * 0.2;
-            int px = (int) Math.round(cx + dx);
-            int py = (int) Math.round(cy + dy);
-            int rad = Math.max(12, p[2]);
-            java.awt.geom.Point2D c = new java.awt.geom.Point2D.Double(px, py);
-            java.awt.geom.Point2D f = new java.awt.geom.Point2D.Double(px + rad, py + rad);
-            int a = (int) (110 * ga);  // per-puff alpha; overlaps build to near-opaque
-            java.awt.Color[] cols = {
-                new java.awt.Color(196, 202, 214, a),
-                new java.awt.Color(150, 158, 176, (int) (a * 0.6f)),
-                new java.awt.Color(96, 104, 124, 0),
-            };
-            float[] fr = {0f, 0.55f, 1f};
-            java.awt.Paint grad = new java.awt.RadialGradientPaint(
-                    c, (float) rad, fr, cols,
-                    java.awt.MultipleGradientPaint.CycleMethod.NO_CYCLE);
-            java.awt.Paint old = g2d.getPaint();
-            g2d.setPaint(grad);
-            g2d.fill(new java.awt.geom.Ellipse2D.Double(px - rad, py - rad,
-                    rad * 2, rad * 2));
-            g2d.setPaint(old);
-        }
-
-        // A broad soft vertical wash centred on the face so no single gap reveals it.
-        int washTop = by - (int) (drawH * 0.06);
-        int washH = (int) (drawH * 0.46);
-        java.awt.geom.Point2D wc = new java.awt.geom.Point2D.Double(cx, washTop + washH * 0.4);
-        java.awt.geom.Point2D wf = new java.awt.geom.Point2D.Double(cx, washTop + washH);
-        java.awt.Paint wg = new java.awt.LinearGradientPaint(wc, wf,
-                new float[]{0f, 0.5f, 1f},
-                new java.awt.Color[]{
-                    new java.awt.Color(210, 216, 228, (int) (150 * ga)),
-                    new java.awt.Color(180, 188, 204, (int) (120 * ga)),
-                    new java.awt.Color(120, 128, 148, 0)});
-        java.awt.Paint old2 = g2d.getPaint();
-        g2d.setPaint(wg);
-        g2d.fillRoundRect(bx - drawW / 2, washTop, drawW * 2, washH,
-                drawW, drawW);
-        g2d.setPaint(old2);
-
-        if (prevInterp != null) {
-            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prevInterp);
-        }
-        if (prevRender != null) {
-            g2d.setRenderingHint(RenderingHints.KEY_RENDERING, prevRender);
         }
     }
 
