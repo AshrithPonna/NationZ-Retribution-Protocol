@@ -3474,7 +3474,7 @@ class GamePanel extends JPanel implements Runnable {
         } else if (dialogueActive) {
             dialogueIndex++;
             dialogueLineMillis = 0;
-            if (dialogueIndex >= DIALOGUE_LINES.length) {
+            if (dialogueIndex >= dialogueScript.length) {
                 dialogueActive = false;
             }
         }
@@ -3487,21 +3487,27 @@ class GamePanel extends JPanel implements Runnable {
      * releases the full respawn wave) the moment the last line finishes, so the game
      * begins immediately after the dialogue. Also steers the cinematic camera: it holds
      * on the survivor while they (or {@code ???}) speak and slides over to the zombie
-     * once that one spawns.
+     * once that one spawns. While the death→reanimate sequence is playing, the intro
+     * dialogue is paused and {@link #updateDeathSequence} owns the shared dialogue state.
      */
     private void updateDialogue(long deltaMillis) {
-        panelUptimeMillis += deltaMillis;
         dialogueWaveMillis += deltaMillis;
+        // During the death flow the narrator dialogue is driven by updateDeathSequence.
+        if (deathPhase != DeathPhase.NONE) {
+            return;
+        }
+        panelUptimeMillis += deltaMillis;
         if (!dialogueTriggered && panelUptimeMillis >= DIALOGUE_TRIGGER_MS) {
             dialogueTriggered = true;
             dialogueActive = true;
+            dialogueScript = DIALOGUE_LINES;
             dialogueIndex = 0;
             dialogueLineMillis = 0;
         }
         if (dialogueActive) {
             dialogueLineMillis += (int) deltaMillis;
-            String speaker = DIALOGUE_LINES[dialogueIndex][0];
-            String line = DIALOGUE_LINES[dialogueIndex][1];
+            String speaker = dialogueScript[dialogueIndex][0];
+            String line = dialogueScript[dialogueIndex][1];
 
             // Release one zombie a short beat into the ZOMBIE line (needs the sheet).
             if (!introZombieSpawned && speaker.equals("ZOMBIE")
@@ -3522,7 +3528,7 @@ class GamePanel extends JPanel implements Runnable {
             if (dialogueLineMillis >= threshold) {
                 dialogueIndex++;
                 dialogueLineMillis = 0;
-                if (dialogueIndex >= DIALOGUE_LINES.length) {
+                if (dialogueIndex >= dialogueScript.length) {
                     dialogueActive = false;
                     introGraceMillis = INTRO_GRACE_MS; // 0 = start play right now
                 }
@@ -3530,15 +3536,28 @@ class GamePanel extends JPanel implements Runnable {
         } else if (!controlsEnabled && dialogueTriggered && introGraceMillis >= 0) {
             introGraceMillis -= (int) deltaMillis;
             if (introGraceMillis <= 0) {
-                controlsEnabled = true;
-                input.setLocked(false);
-                releaseEnemyWave();
-                introFocus = 0; // zoom back out to the normal wide play view
-                // Fire the "Wave One" title card + screen shake as the camera pulls out.
-                waveOverlayActive = true;
-                waveOverlayMillis = 0;
+                finishIntroDialogue();
             }
         }
+    }
+
+    /**
+     * Ends the intro cinematic and starts play: unlocks control, drops the opening wave,
+     * pulls the camera back to the wide view and fires the "Wave One" title card + screen
+     * shake. Shared by the natural dialogue completion and the SKIP button.
+     */
+    private void finishIntroDialogue() {
+        dialogueActive = false;
+        if (controlsEnabled) {
+            return;
+        }
+        controlsEnabled = true;
+        input.setLocked(false);
+        releaseEnemyWave();
+        introFocus = 0; // zoom back out to the normal wide play view
+        // Fire the "Wave One" title card + screen shake as the camera pulls out.
+        waveOverlayActive = true;
+        waveOverlayMillis = 0;
     }
 
     /** Drops a single zombie at the first spawn point for the intro beat. */
