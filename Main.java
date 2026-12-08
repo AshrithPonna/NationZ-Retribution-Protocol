@@ -2103,7 +2103,7 @@ class GamePanel extends JPanel implements Runnable {
 
     /**
      * Parry health reward: after a successful parry finishes, a looping sparkle sprite
-     * ({@code HealthAsset.png}, 288x32 = 9 tiles of 32x32) rides the survivor while their
+     * ({@code HealthAsset.png}, 368x96 = 8x2 grid of 46x48 tiles) rides the survivor while their
      * health climbs a small amount, animated up over {@link #HEALTH_SPARKLE_MS} so the bar
      * visibly fills for the duration of the effect. {@code healthSparkleMillis} counts the
      * remaining effect time (single-writer on the loop thread).
@@ -2741,6 +2741,7 @@ class GamePanel extends JPanel implements Runnable {
         updateDialogue(deltaMillis);
         updateCamera(deltaMillis);
         updateWaveOverlay(deltaMillis);
+        updateOverlaysFx(deltaMillis);
     }
 
     /**
@@ -3345,6 +3346,10 @@ class GamePanel extends JPanel implements Runnable {
         }
         // Post-parry health sparkle rides the survivor (world-space, so it follows them).
         paintHealthSparkle(g2d);
+        // Reanimation burst plays over the survivor as they come back to life.
+        paintRespawnFx(g2d);
+        // Speech bubble floats above the survivor's head while they talk.
+        paintCommunicationBubble(g2d);
         // Coin pickups lie on the floor: drawn over the scene, under the FX/HUD.
         drawCoins(g2d);
         // The walkable arena's boundary line (world-space, so it tracks the camera).
@@ -3700,8 +3705,12 @@ class GamePanel extends JPanel implements Runnable {
         int elapsed = HEALTH_SPARKLE_MS - healthSparkleMillis;
         int frame = (int) ((elapsed / HEALTH_SPARKLE_FRAME_MS) % healthSparkleFrames.size());
         int size = Math.max(1, (int) Math.round(HEALTH_SPARKLE_DRAW * scale));
-        int px = offsetX + (int) Math.round(player.getX() * scale) - size / 2;
-        int py = offsetY + (int) Math.round(player.getY() * scale) - size;
+        // HealthAsset tiles are 46x48, so keep the sprite undistorted: size is the
+        // height and the width follows the tile aspect ratio.
+        int h = size;
+        int w = Math.max(1, Math.round(h * healthSparkleAspect));
+        int px = offsetX + (int) Math.round(player.getX() * scale) - w / 2;
+        int py = offsetY + (int) Math.round(player.getY() * scale) - h;
         Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
         g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
                 RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
@@ -3709,11 +3718,108 @@ class GamePanel extends JPanel implements Runnable {
         float fade = Math.min(1f, healthSparkleMillis / (HEALTH_SPARKLE_MS * 0.25f));
         BufferedImage img = healthSparkleFrames.get(frame);
         if (fade >= 0.999f) {
-            g2d.drawImage(img, px, py, size, size, null);
+            g2d.drawImage(img, px, py, w, h, null);
         } else {
             java.awt.image.RescaleOp op = new java.awt.image.RescaleOp(
                     new float[] { 1f, 1f, 1f, fade }, new float[] { 0f, 0f, 0f, 0f }, null);
-            g2d.drawImage(op.filter(img, null), px, py, size, size, null);
+            g2d.drawImage(op.filter(img, null), px, py, w, h, null);
+        }
+        if (prev != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
+        }
+    }
+
+    /**
+     * Advances the speech-bubble and respawn-burst overlay clocks. The communication
+     * bubble loops whenever the survivor is the active dialogue speaker; the respawn
+     * burst counts down its one-shot playback. Both tick every frame (even during the
+     * frozen death→reanimate window) so the welcome-back effects animate.
+     */
+    private void updateOverlaysFx(long deltaMillis) {
+        // Speech bubble: active only while the SURVIVOR is the one talking on-screen.
+        boolean talking = isSurvivorTalking();
+        if (talking) {
+            // Restart the loop each time the survivor begins a new line.
+            if (!communicationWasActive) {
+                communicationClockMillis = 0;
+            }
+            communicationClockMillis += (int) deltaMillis;
+        }
+        communicationWasActive = talking;
+
+        if (respawnMillis > 0) {
+            respawnMillis -= (int) deltaMillis;
+            if (respawnMillis < 0) {
+                respawnMillis = 0;
+            }
+        }
+    }
+
+    /**
+     * True when a dialogue is showing and its current line is spoken by the survivor
+     * (the {@code "SURVIVOR"} label), so the speech bubble should float overhead.
+     */
+    private boolean isSurvivorTalking() {
+        if (!dialogueActive || player == null || player.isDead()) {
+            return false;
+        }
+        String[][] script = dialogueScript;
+        int idx = dialogueIndex;
+        return script != null && idx >= 0 && idx < script.length
+                && "SURVIVOR".equals(script[idx][0]);
+    }
+
+    /**
+     * Draws the looping CommunicationAsset speech bubble just above the survivor's head
+     * (world-space) while they talk. Uses the same camera transform as the sprites so the
+     * bubble tracks the survivor and the screen shake.
+     */
+    private void paintCommunicationBubble(Graphics2D g2d) {
+        if (!isSurvivorTalking() || communicationFrames.isEmpty()) {
+            return;
+        }
+        int frame = (int) ((communicationClockMillis / OVERLAY_FRAME_MS) % communicationFrames.size());
+        int h = Math.max(1, (int) Math.round(36 * 1.4 * scale));
+        int w = h; // tiles are square 36x36
+        int pcx = offsetX + (int) Math.round(player.getX() * scale);
+        int pcy = offsetY + (int) Math.round(player.getY() * scale);
+        int px = pcx - w / 2;
+        int py = pcy - h - (int) Math.round(58 * scale); // float above the head
+        Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        g2d.drawImage(communicationFrames.get(frame), px, py, w, h, null);
+        if (prev != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
+        }
+    }
+
+    /**
+     * Draws the one-shot RespawnAsset reanimation burst centred on the survivor
+     * (world-space) during the welcome-back beat, fading over its final third.
+     */
+    private void paintRespawnFx(Graphics2D g2d) {
+        if (respawnMillis <= 0 || player == null || respawnFrames.isEmpty()) {
+            return;
+        }
+        int elapsed = RESPAWN_ANIM_MS - respawnMillis;
+        int frame = Math.min(respawnFrames.size() - 1,
+                (int) ((elapsed / (float) RESPAWN_ANIM_MS) * respawnFrames.size()));
+        int h = Math.max(1, (int) Math.round(88 * scale));
+        int w = Math.max(1, Math.round(h * respawnAspect));
+        int px = offsetX + (int) Math.round(player.getX() * scale) - w / 2;
+        int py = offsetY + (int) Math.round(player.getY() * scale) - h / 2;
+        Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        float fade = Math.min(1f, respawnMillis / (RESPAWN_ANIM_MS * 0.34f));
+        BufferedImage img = respawnFrames.get(frame);
+        if (fade >= 0.999f) {
+            g2d.drawImage(img, px, py, w, h, null);
+        } else {
+            java.awt.image.RescaleOp op = new java.awt.image.RescaleOp(
+                    new float[] { 1f, 1f, 1f, fade }, new float[] { 0f, 0f, 0f, 0f }, null);
+            g2d.drawImage(op.filter(img, null), px, py, w, h, null);
         }
         if (prev != null) {
             g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
@@ -4013,6 +4119,8 @@ class GamePanel extends JPanel implements Runnable {
                     dialogueIndex = 0;
                     dialogueLineMillis = 0;
                     dialogueActive = true;
+                    // Reanimation burst plays right as the survivor comes back to life.
+                    respawnMillis = RESPAWN_ANIM_MS;
                     deathPhase = DeathPhase.RESUME;
                     deathPhaseMillis = 0;
                 }
