@@ -2084,6 +2084,7 @@ class GamePanel extends JPanel implements Runnable {
     private static final int INTRO_ZOMBIE_DELAY_MS = 2000; // after first prompt
     private static final int INTRO_GRACE_MS = 0;           // game starts right after the last line
     private static final int DIALOGUE_HOLD_MS = 2400;      // linger after a line is revealed
+    private static final int DIALOGUE_FADE_OUT_MS = 700;   // last-line fade-out tail
 
     /**
      * Cinematic camera. The world transform is the fit-to-panel scale multiplied by
@@ -3629,7 +3630,9 @@ class GamePanel extends JPanel implements Runnable {
     private void beginDeathSequence() {
         deathPhase = DeathPhase.DIALOGUE;
         deathPhaseMillis = 0;
-        deathWashMillis = 0;
+        // Seed the wash at full so the red hue carries over from the heart-pop death screen
+        // without re-fading (which would read as a screen flicker when the bunny starts).
+        deathWashMillis = DEATH_FADE_IN_MS;
         heartFill = 0f;
         heartHoldMillis = 0;
         deathLineElapsed = 0f;
@@ -3791,6 +3794,24 @@ class GamePanel extends JPanel implements Runnable {
         }
         String speaker = dscript[dialogueIndex][0];
         String line = dscript[dialogueIndex][1];
+
+        // Last line of the active script fades out over its final beat instead of vanishing
+        // (shared by the intro and the death→reanimate dialogue, which reuse this renderer).
+        int hold = (deathPhase != DeathPhase.NONE) ? DEATH_LINE_HOLD_MS : DIALOGUE_HOLD_MS;
+        int totalLineMs = line.length() * DIALOGUE_CHAR_MS + hold;
+        if (dialogueIndex == dscript.length - 1 && totalLineMs > DIALOGUE_FADE_OUT_MS) {
+            int fadeStart = totalLineMs - DIALOGUE_FADE_OUT_MS;
+            if (dialogueLineMillis > fadeStart) {
+                float fa = (totalLineMs - dialogueLineMillis) / (float) DIALOGUE_FADE_OUT_MS;
+                if (fa < 0f) {
+                    fa = 0f;
+                } else if (fa > 1f) {
+                    fa = 1f;
+                }
+                g2d.setComposite(java.awt.AlphaComposite.getInstance(
+                        java.awt.AlphaComposite.SRC_OVER, fa));
+            }
+        }
 
         int cell = DIALOGUE_CELL;
         int charAdv = 6 * cell;                 // 5-wide glyph + 1 gap
