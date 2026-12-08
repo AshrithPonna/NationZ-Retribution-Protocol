@@ -2122,7 +2122,11 @@ class GamePanel extends JPanel implements Runnable {
     private static final int HEALTH_SPARKLE_MS = 1600;
     private static final int HEALTH_SPARKLE_FRAME_MS = 80;
     private static final int HEALTH_SPARKLE_HEAL = 10;
-    private static final int HEALTH_SPARKLE_DRAW = 64; // map-px draw size of the sparkle
+    /**
+     * The HealthAsset ring is sized relative to the survivor so it fully encircles them:
+     * its drawn height is the player's on-screen sprite size multiplied by this factor.
+     */
+    private static final float HEALTH_SPARKLE_COVER = 1.5f;
     /** Frame timing for the communication + respawn overlay animations. */
     private static final int OVERLAY_FRAME_MS = 70;
 
@@ -2144,7 +2148,17 @@ class GamePanel extends JPanel implements Runnable {
     private final java.util.List<BufferedImage> respawnFrames = new java.util.ArrayList<>();
     private float respawnAspect = 1f;
     private int respawnMillis = 0;
-    private static final int RESPAWN_ANIM_MS = 900;
+    /**
+     * When set at revive, the burst waits until the welcome-back dialogue has faded
+     * (respawnQueued -> respawnPendingMillis) and then plays for RESPAWN_ANIM_MS. This
+     * makes the heavenly reanimation land AFTER the dialogue rather than on top of it.
+     */
+    private boolean respawnQueued = false;
+    private int respawnPendingMillis = 0;
+    /** Longer one-shot playback of the heavenly reanimation burst. */
+    private static final int RESPAWN_ANIM_MS = 1600;
+    /** Delay after the welcome-back dialogue fades before the burst starts. */
+    private static final int RESPAWN_DIALOGUE_GAP_MS = 1000;
     /** Matches Player.PARRY_DURATION: the sparkle starts after the parry star clears. */
     private static final int PARRY_FX_DURATION = 600;
     private int healthSparkleMillis = 0;
@@ -3712,13 +3726,14 @@ class GamePanel extends JPanel implements Runnable {
         }
         int elapsed = HEALTH_SPARKLE_MS - healthSparkleMillis;
         int frame = (int) ((elapsed / HEALTH_SPARKLE_FRAME_MS) % healthSparkleFrames.size());
-        int size = Math.max(1, (int) Math.round(HEALTH_SPARKLE_DRAW * scale));
-        // HealthAsset tiles are 46x48, so keep the sprite undistorted: size is the
-        // height and the width follows the tile aspect ratio.
-        int h = size;
+        // Size the ring relative to the survivor so it fully surrounds them, and keep the
+        // sprite undistorted (tiles are 46x48): the height drives the width via the aspect.
+        int base = Math.max(1, (int) Math.round(player.getSpriteSize() * scale));
+        int h = Math.max(1, Math.round(base * HEALTH_SPARKLE_COVER));
         int w = Math.max(1, Math.round(h * healthSparkleAspect));
+        // Centre the ring on the player's body so the survivor sits inside it.
         int px = offsetX + (int) Math.round(player.getX() * scale) - w / 2;
-        int py = offsetY + (int) Math.round(player.getY() * scale) - h;
+        int py = offsetY + (int) Math.round(player.getY() * scale) - h / 2;
         Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
         g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
                 RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
@@ -3755,7 +3770,19 @@ class GamePanel extends JPanel implements Runnable {
         }
         communicationWasActive = talking;
 
-        if (respawnMillis > 0) {
+        // Respawn burst: once the welcome-back dialogue has faded, hold for a second, then
+        // play the (now longer) heavenly reanimation burst.
+        if (respawnQueued && !dialogueActive) {
+            respawnQueued = false;
+            respawnPendingMillis = RESPAWN_DIALOGUE_GAP_MS;
+        }
+        if (respawnPendingMillis > 0) {
+            respawnPendingMillis -= (int) deltaMillis;
+            if (respawnPendingMillis <= 0) {
+                respawnPendingMillis = 0;
+                respawnMillis = RESPAWN_ANIM_MS;
+            }
+        } else if (respawnMillis > 0) {
             respawnMillis -= (int) deltaMillis;
             if (respawnMillis < 0) {
                 respawnMillis = 0;
@@ -4069,6 +4096,10 @@ class GamePanel extends JPanel implements Runnable {
         heartFill = 0f;
         heartHoldMillis = 0;
         deathLineElapsed = 0f;
+        // Clear any reanimation-burst state from a previous death.
+        respawnQueued = false;
+        respawnPendingMillis = 0;
+        respawnMillis = 0;
         dialogueScript = DEATH_LINES;
         dialogueIndex = 0;
         dialogueLineMillis = 0;
@@ -4127,8 +4158,9 @@ class GamePanel extends JPanel implements Runnable {
                     dialogueIndex = 0;
                     dialogueLineMillis = 0;
                     dialogueActive = true;
-                    // Reanimation burst plays right as the survivor comes back to life.
-                    respawnMillis = RESPAWN_ANIM_MS;
+                    // Queue the heavenly reanimation burst; it plays ~1 s AFTER the
+                    // welcome-back dialogue has faded (handled in updateOverlaysFx).
+                    respawnQueued = true;
                     deathPhase = DeathPhase.RESUME;
                     deathPhaseMillis = 0;
                 }
