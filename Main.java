@@ -63,8 +63,11 @@ public class Main {
         SpriteSheet top = SpriteSheet.load(SPRITE_DIR + "/scientist_top.png", 48, 48);
         Player player = new Player(legs, top, 960, 760, 5, 1);
         SpriteSheet zombie = SpriteSheet.load(SPRITE_DIR + "/zombie.png", 32, 32);
-        Enemy enemy = new Enemy(zombie, 500, 500);
-        return new GamePanel(MAP_DIR + "/01_survivor_safehouse_furnished_2x.png", player, enemy);
+        GamePanel panel = new GamePanel(MAP_DIR + "/01_survivor_safehouse_furnished_2x.png", player, null);
+        // Keep a live zombie at EVERY spawn point at once; each respawns at its own
+        // point shortly after it dies, so all of these spots are always occupied.
+        panel.setRespawnEnemy(zombie, new int[][] { { 376, 702 }, { 1356, 579 } });
+        return panel;
     }
 }
 
@@ -1722,8 +1725,30 @@ class GamePanel extends JPanel implements Runnable {
 
     private final BufferedImage mapImage;
     private final Player player;
-    private final Enemy enemy;
+    /**
+     * All live zombies, indexed by spawn point. Each entry is the enemy currently
+     * occupying that spawn point, or {@code null} while its zombie is dead and waiting
+     * out the respawn delay. {@link #respawnTimers} runs parallel to this and counts
+     * down (ms) the pause before a fresh zombie drops in at that point; a value of
+     * {@code -1} means a live zombie currently occupies the slot. Keeping one zombie
+     * per point alive simultaneously is what makes ALL spawn points active at once.
+     */
+    private Enemy[] enemySlots = new Enemy[0];
+    private int[] respawnTimers = new int[0];
     private final KeyInput input = new KeyInput();
+
+    /**
+     * Respawn wiring: {@code enemySheet} is kept so the panel can build a fresh zombie
+     * at {@code enemySpawnX/Y} after the current one vanishes. {@code enemyRespawnMillis}
+     * counts down the brief pause before the next zombie appears. Set via {@link #setRespawnEnemy}.
+     */
+    private SpriteSheet enemySheet;
+    /** Spawn points (map px); a zombie is kept alive at every point at once. */
+    private int[][] enemySpawns = { { 376, 702 }, { 1356, 579 } };
+    private static final int ENEMY_RESPAWN_DELAY = 1200;
+
+    /** Total coins collected, shown by the HUD coin counter. */
+    private int coinsCollected = 0;
 
     private volatile boolean running = false;
     private Thread gameThread;
@@ -1777,7 +1802,6 @@ class GamePanel extends JPanel implements Runnable {
     private final java.util.List<BufferedImage> coinSpin = new java.util.ArrayList<>();
     private final java.util.List<BufferedImage> coinSparkle = new java.util.ArrayList<>();
     private final java.util.List<CoinPickup> coins = new java.util.ArrayList<>();
-    private boolean coinSpawned = false;  // guards against multiple drops
     /** Draw size (map px) of the 16x16 source coin tiles. */
     private static final int COIN_DRAW_SIZE = 56;
     /** Centre-to-centre distance within which a coin starts homing on the player. */
@@ -1790,6 +1814,36 @@ class GamePanel extends JPanel implements Runnable {
     private static final int COIN_SPARKLE_MS = 70;
     /** Speed the spin animation advances at (ms per frame). */
     private static final int COIN_SPIN_MS = 90;
+
+    /** On-screen (px) size of the HUD health/coin icons and the pixel digit cell. */
+    private static final int HUD_ICON_SIZE = 26;
+    private static final int HUD_ICON_GAP = 10;
+    private static final int HUD_DIGIT_CELL = 4; // screen px per pixel-font "pixel"
+
+    /**
+     * Dialogue/chat box: appears {@link #DIALOGUE_TRIGGER_MS} after the panel loads. The
+     * top shows the contact portrait (tile 0,0 of contact_scientist_top.png = 293x250);
+     * below it, the speaker name and a wavy, animated 8-bit pixel-text line. Sample
+     * script in {@link #DIALOGUE_LINES}; click to advance. All state is on EDT + loop
+     * thread, guarded by {@code volatile}/single-writer conventions used elsewhere.
+     */
+    private BufferedImage dialoguePortrait;
+    private static final String[][] DIALOGUE_LINES = {
+            {"SURVIVOR", "NATIONZ UPLINK ESTABLISHED."},
+            {"DR. VOSS", "SURVIVOR, THE HORDE IS BREACHING THE SAFEHOUSE."},
+            {"DR. VOSS", "CLEAR THE FLOOR. I'LL TRACK YOUR PROGRESS."},
+            {"SURVIVOR", "KILL ZOMBIES, COLLECT COINS. GOOD LUCK."},
+    };
+    private volatile boolean dialogueTriggered = false;
+    private volatile boolean dialogueActive = false;
+    private volatile int dialogueIndex = 0;
+    private long panelUptimeMillis = 0;     // loop-thread only
+    private int dialogueLineMillis = 0;     // loop-thread only (typewriter reveal)
+    private long dialogueWaveMillis = 0;    // loop-thread only (wave phase)
+    private static final int DIALOGUE_TRIGGER_MS = 5000;
+    private static final int DIALOGUE_CELL = 3;       // screen px per pixel-font pixel
+    private static final int DIALOGUE_CHAR_MS = 26;   // ms revealed per dialogue character
+    private static final int DIALOGUE_WAVE_MS = 1100; // duration of the one-shot wave wobble
 
     public GamePanel(String mapPath, Player player) {
         this(mapPath, new Dimension(1100, 850), player, null);
@@ -1806,7 +1860,12 @@ class GamePanel extends JPanel implements Runnable {
     public GamePanel(String mapPath, Dimension displaySize, Player player, Enemy enemy) {
         this.mapImage = loadMap(mapPath);
         this.player = player;
-        this.enemy = enemy;
+        // Legacy single-enemy path: wrap it in a one-slot array. The multi-spawn
+        // setup is wired through setRespawnEnemy(...) which overwrites these.
+        if (enemy != null) {
+            this.enemySlots = new Enemy[] { enemy };
+            this.respawnTimers = new int[] { -1 };
+        }
         setPreferredSize(displaySize);
         setBackground(java.awt.Color.BLACK);
 
@@ -1819,6 +1878,7 @@ class GamePanel extends JPanel implements Runnable {
             @Override
             public void mousePressed(MouseEvent e) {
                 requestFocusInWindow();
+                advanceDialogue();
             }
         });
 
@@ -1856,6 +1916,7 @@ class GamePanel extends JPanel implements Runnable {
         loadHeartFrames();
         loadHealthBar();
         loadCoinFrames();
+        loadDialoguePortrait();
     }
 
     /**
@@ -1947,6 +2008,7 @@ class GamePanel extends JPanel implements Runnable {
             // Flicker window finished: begin (0 -> 1) then accumulate the overlay clock.
             deathOverlayMillis = deathOverlayMillis == 0 ? 1 : deathOverlayMillis + (int) deltaMillis;
         }
+        updateDialogue(deltaMillis);
     }
 
     private BufferedImage loadMap(String path) {
@@ -1957,7 +2019,12 @@ class GamePanel extends JPanel implements Runnable {
                 return null;
             }
             BufferedImage src = ImageIO.read(file);
-            return blackenBackground(src);
+            BufferedImage out = blackenBackground(src);
+            // Burn out the baked-in text in the top-left of the safehouse art. The
+            // requested map-pixel box (x -53..569, y 2..133) is clamped to the image
+            // and painted pure black so it matches the panel background.
+            blackenRegion(out, 0, 2, 569, 133);
+            return out;
         } catch (IOException e) {
             System.err.println("Failed to load map: " + path + " (" + e.getMessage() + ")");
             return null;
@@ -1997,6 +2064,26 @@ class GamePanel extends JPanel implements Runnable {
         return out;
     }
 
+    /**
+     * Paints an opaque pure-black rectangle over the given image between two opposite
+     * corners (inclusive), clamped to the image bounds. Used to erase baked-in text
+     * from the safehouse art that {@link #blackenBackground} can't remove because the
+     * glyphs are a distinct colour rather than the room's background tone.
+     */
+    private static void blackenRegion(BufferedImage img, int x0, int y0, int x1, int y1) {
+        int w = img.getWidth();
+        int h = img.getHeight();
+        int left = Math.max(0, Math.min(x0, x1));
+        int right = Math.min(w - 1, Math.max(x0, x1));
+        int top = Math.max(0, Math.min(y0, y1));
+        int bottom = Math.min(h - 1, Math.max(y0, y1));
+        for (int y = top; y <= bottom; y++) {
+            for (int x = left; x <= right; x++) {
+                img.setRGB(x, y, 0xFF000000); // opaque black
+            }
+        }
+    }
+
     public void startGame() {
         if (running) {
             return;
@@ -2022,17 +2109,24 @@ class GamePanel extends JPanel implements Runnable {
 
             if (mapImage != null && player != null) {
                 player.update(deltaMillis, input, mapImage.getWidth(), mapImage.getHeight());
-                if (enemy != null) {
-                    enemy.update(deltaMillis, player, mapImage.getWidth(), mapImage.getHeight());
+                // Update every live zombie. A zombie that has fully vanished drops its
+                // coin, frees its slot, and starts that slot's independent respawn timer.
+                for (int i = 0; i < enemySlots.length; i++) {
+                    Enemy e = enemySlots[i];
+                    if (e == null) {
+                        continue;
+                    }
+                    e.update(deltaMillis, player, mapImage.getWidth(), mapImage.getHeight());
+                    if (e.isGone()) {
+                        coins.add(new CoinPickup(e.getX(), e.getY()));
+                        enemySlots[i] = null;
+                        respawnTimers[i] = ENEMY_RESPAWN_DELAY;
+                    }
                 }
                 resolveMelee();
                 resolveBlock();
-                // A coin drops once the zombie has fully faded away (one per kill).
-                if (enemy != null && enemy.isGone() && !coinSpawned) {
-                    coins.add(new CoinPickup(enemy.getX(), enemy.getY()));
-                    coinSpawned = true;
-                }
                 updateCoins(deltaMillis);
+                updateEnemyRespawn(deltaMillis);
                 tickOverlays(deltaMillis);
             }
             repaint();
@@ -2114,6 +2208,7 @@ class GamePanel extends JPanel implements Runnable {
                     c.state = CoinPickup.SPARKLE;
                     c.frame = 0;
                     c.animClock = 0;
+                    coinsCollected++; // count the pickup for the HUD
                 } else if (d > 1e-3f) {
                     // Speed ramps up the closer it gets, but the travel direction is
                     // always re-pointed straight at the player each frame.
@@ -2184,21 +2279,28 @@ class GamePanel extends JPanel implements Runnable {
      * blood). Only distance + facing are used for now; there is no health or death.
      */
     private void resolveMelee() {
-        if (enemy == null || player == null || !player.consumeAttackStart()) {
+        if (player == null || !player.consumeAttackStart()) {
             return;
         }
-        float dx = enemy.getX() - player.getX();
-        float dy = enemy.getY() - player.getY();
-        float dist = (float) Math.sqrt(dx * dx + dy * dy);
-        if (dist > MELEE_RANGE) {
-            return;
+        // A swing can connect with EVERY zombie in front of the player and within
+        // range, not just one, so a crowd of respawning zombies all take the hit.
+        for (Enemy enemy : enemySlots) {
+            if (enemy == null || enemy.isDead()) {
+                continue;
+            }
+            float dx = enemy.getX() - player.getX();
+            float dy = enemy.getY() - player.getY();
+            float dist = (float) Math.sqrt(dx * dx + dy * dy);
+            if (dist > MELEE_RANGE) {
+                continue;
+            }
+            // Require the zombie to be in front of the player's facing so a swing only
+            // hits what the player is actually pointing at.
+            if (!isInFront(dx, dy, player.getFacing())) {
+                continue;
+            }
+            enemy.takeHit(player.getX(), player.getY());
         }
-        // Require the zombie to be in front of the player's facing so a swing only
-        // hits what the player is actually pointing at (single enemy for now).
-        if (!isInFront(dx, dy, player.getFacing())) {
-            return;
-        }
-        enemy.takeHit(player.getX(), player.getY());
     }
 
     /**
@@ -2218,36 +2320,43 @@ class GamePanel extends JPanel implements Runnable {
      * The strike latch is consumed exactly once per swing.
      */
     private void resolveBlock() {
-        if (enemy == null || player == null) {
+        if (player == null) {
             return;
         }
-        // Consume the strike latch every frame; only act on the landing frame.
-        if (!enemy.consumeStrike()) {
-            return;
-        }
-        if (player.isDead() || enemy.isDead()) {
-            return;
-        }
-        float dx = enemy.getX() - player.getX();
-        float dy = enemy.getY() - player.getY();
-        float dist = (float) Math.sqrt(dx * dx + dy * dy);
-        if (dist > MELEE_RANGE) {
-            return; // too far; the swing just whiffs
-        }
-        // Impact roughly midway, biased toward the player's guard.
-        float impactX = player.getX() + dx * 0.6f;
-        float impactY = player.getY() + dy * 0.6f;
-        if (player.isBlocking() && player.isInParryWindow()) {
-            // Perfectly-timed parry: flashy star + stagger the zombie (no damage).
-            player.triggerParryFx(impactX, impactY);
-            enemy.parryStagger();
-        } else if (player.isBlocking()) {
-            // Normal block: deflect with a silver ring, push the zombie back.
-            player.triggerBlockFx(impactX, impactY);
-            enemy.blockedBackoff();
-        } else {
-            // Unblocked hit in range: the zombie bites for ZOMBIE_DAMAGE.
-            player.takeDamage(ZOMBIE_DAMAGE);
+        // Resolve every zombie whose swing lands this frame. Consume each strike latch
+        // so exactly one outcome fires per swing, then apply parry/block/hit.
+        for (Enemy enemy : enemySlots) {
+            if (enemy == null) {
+                continue;
+            }
+            // Consume the strike latch every frame; only act on the landing frame.
+            if (!enemy.consumeStrike()) {
+                continue;
+            }
+            if (player.isDead() || enemy.isDead()) {
+                continue;
+            }
+            float dx = enemy.getX() - player.getX();
+            float dy = enemy.getY() - player.getY();
+            float dist = (float) Math.sqrt(dx * dx + dy * dy);
+            if (dist > MELEE_RANGE) {
+                continue; // too far; the swing just whiffs
+            }
+            // Impact roughly midway, biased toward the player's guard.
+            float impactX = player.getX() + dx * 0.6f;
+            float impactY = player.getY() + dy * 0.6f;
+            if (player.isBlocking() && player.isInParryWindow()) {
+                // Perfectly-timed parry: flashy star + stagger the zombie (no damage).
+                player.triggerParryFx(impactX, impactY);
+                enemy.parryStagger();
+            } else if (player.isBlocking()) {
+                // Normal block: deflect with a silver ring, push the zombie back.
+                player.triggerBlockFx(impactX, impactY);
+                enemy.blockedBackoff();
+            } else {
+                // Unblocked hit in range: the zombie bites for ZOMBIE_DAMAGE.
+                player.takeDamage(ZOMBIE_DAMAGE);
+            }
         }
     }
 
@@ -2287,25 +2396,28 @@ class GamePanel extends JPanel implements Runnable {
         offsetY = (panelH - drawH) / 2;
 
         g2d.drawImage(mapImage, offsetX, offsetY, drawW, drawH, null);
-        // Normally the player is drawn last (in front). But while the zombie is
-        // attacking, draw it on top so its swing is fully visible instead of being
-        // hidden behind the player's sprite.
-        if (enemy != null && enemy.isAttacking()) {
-            if (player != null) {
-                player.draw(g2d, scale, offsetX, offsetY);
-            }
-            enemy.draw(g2d, scale, offsetX, offsetY);
-        } else {
-            if (enemy != null) {
+        // Draw zombies that are NOT mid-swing first (behind the player), then the
+        // player, then any swinging zombies on top so their attack reads clearly
+        // instead of being hidden behind the survivor's sprite. With multiple live
+        // zombies, each is layered by its own attacking state.
+        for (Enemy enemy : enemySlots) {
+            if (enemy != null && !enemy.isAttacking()) {
                 enemy.draw(g2d, scale, offsetX, offsetY);
             }
-            if (player != null) {
-                player.draw(g2d, scale, offsetX, offsetY);
+        }
+        if (player != null) {
+            player.draw(g2d, scale, offsetX, offsetY);
+        }
+        for (Enemy enemy : enemySlots) {
+            if (enemy != null && enemy.isAttacking()) {
+                enemy.draw(g2d, scale, offsetX, offsetY);
             }
         }
         // Blood spray sits on top of everything so it reads as foreground gore.
-        if (enemy != null) {
-            enemy.drawBlood(g2d, scale, offsetX, offsetY);
+        for (Enemy enemy : enemySlots) {
+            if (enemy != null) {
+                enemy.drawBlood(g2d, scale, offsetX, offsetY);
+            }
         }
         // Reflective block FX draws on top so the deflection flash reads as a highlight.
         if (player != null) {
@@ -2328,11 +2440,14 @@ class GamePanel extends JPanel implements Runnable {
         // legible, but the vignette still tints the scene around it.
         if (player != null) {
             paintHealthBar(g2d, panelW);
+            paintHudIndicators(g2d, panelW);
         }
 
         if (showCoords) {
             paintCoordOverlay(g2d, panelW, panelH);
         }
+        // Dialogue/chat box (portrait + wavy 8-bit text) on top of the HUD.
+        paintDialogueBox(g2d, panelW, panelH);
         g2d.dispose();
     }
 
@@ -2388,6 +2503,404 @@ class GamePanel extends JPanel implements Runnable {
 
         if (prevInterp != null) {
             g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prevInterp);
+        }
+    }
+
+    /**
+     * Enables multi-spawn zombie waves: keeps a LIVE zombie at EVERY spawn point at once.
+     * Builds one slot per entry of {@code spawns} (each an int[]{x,y} in map px) and
+     * immediately fills all of them, so the whole set of points is occupied from the
+     * start. When a zombie dies its slot empties and, after {@link #ENEMY_RESPAWN_DELAY}
+     * ms, a fresh zombie drops back in at that SAME point - so every point stays active
+     * independently rather than a single zombie cycling between them.
+     */
+    public void setRespawnEnemy(SpriteSheet sheet, int[][] spawns) {
+        this.enemySheet = sheet;
+        if (spawns == null || spawns.length == 0) {
+            return;
+        }
+        this.enemySpawns = spawns;
+        this.enemySlots = new Enemy[spawns.length];
+        this.respawnTimers = new int[spawns.length];
+        // Spawn one zombie at every point immediately (all slots active from frame 1).
+        for (int i = 0; i < spawns.length; i++) {
+            enemySlots[i] = new Enemy(sheet, spawns[i][0], spawns[i][1]);
+            respawnTimers[i] = -1; // -1 marks a live zombie occupying the slot
+        }
+    }
+
+    /**
+     * Advances each empty slot's independent respawn countdown. When a slot's timer
+     * elapses, a fresh zombie is dropped in at that slot's OWN spawn point, so every
+     * point re-arms on its own schedule (no shared/alternating timer).
+     */
+    private void updateEnemyRespawn(long deltaMillis) {
+        if (enemySheet == null) {
+            return;
+        }
+        for (int i = 0; i < enemySlots.length; i++) {
+            if (enemySlots[i] != null) {
+                continue; // live zombie here
+            }
+            respawnTimers[i] -= (int) deltaMillis;
+            if (respawnTimers[i] <= 0) {
+                int[] s = enemySpawns[i];
+                enemySlots[i] = new Enemy(enemySheet, s[0], s[1]);
+                respawnTimers[i] = -1;
+            }
+        }
+    }
+
+    /**
+     * Draws the small HUD indicators immediately to the LEFT of the health bar: a heart
+     * icon (first frame of the breaking-heart strip), then a coin icon (first spin frame)
+     * followed by an 8-bit pixel count of coins collected. Laid out right-to-left so the
+     * bar stays anchored at the top-right while the indicators grow toward the centre.
+     */
+    private void paintHudIndicators(Graphics2D g2d, int panelW) {
+        final int barY = HEALTH_BAR_PAD;
+        int barLeftX;
+        int barCenterY;
+        if (barUnder != null) {
+            int trackW = Math.round(barUnder.getWidth() * HEALTH_BAR_SCALE);
+            int trackH = Math.round(barUnder.getHeight() * HEALTH_BAR_SCALE);
+            barLeftX = panelW - HEALTH_BAR_PAD - trackW;
+            barCenterY = barY + trackH / 2;
+        } else {
+            barLeftX = panelW - HEALTH_BAR_PAD;
+            barCenterY = barY + HUD_ICON_SIZE / 2;
+        }
+        int iconY = barCenterY - HUD_ICON_SIZE / 2;
+
+        final String count = Integer.toString(coinsCollected);
+        final int digitW = 3 * HUD_DIGIT_CELL;
+        final int digitGap = HUD_DIGIT_CELL;
+        final int numberW = count.length() * digitW + Math.max(0, count.length() - 1) * digitGap;
+
+        // Right-to-left: heart (nearest the bar), then the coin number, then the coin icon.
+        int heartX = barLeftX - HUD_ICON_GAP - HUD_ICON_SIZE;
+        int numX = heartX - HUD_ICON_GAP - numberW;
+        int coinX = numX - HUD_ICON_GAP - HUD_ICON_SIZE;
+
+        Object prevInterp = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+
+        if (!heartFrames.isEmpty()) {
+            g2d.drawImage(heartFrames.get(0), heartX, iconY,
+                    HUD_ICON_SIZE, HUD_ICON_SIZE, null);
+        }
+        if (!coinSpin.isEmpty()) {
+            g2d.drawImage(coinSpin.get(0), coinX, iconY,
+                    HUD_ICON_SIZE, HUD_ICON_SIZE, null);
+        }
+        drawPixelDigits(g2d, count, numX, barCenterY - (5 * HUD_DIGIT_CELL) / 2,
+                new java.awt.Color(255, 226, 120)); // gold, matches the coin
+
+        if (prevInterp != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prevInterp);
+        }
+    }
+
+    /**
+     * 3x5 pixel-art digit bitmaps; each row is the low 3 bits (left-to-right). Used to
+     * render the coin counter as crisp 8-bit text at integer {@link #HUD_DIGIT_CELL} scale.
+     */
+    private static final int[][] PIXEL_DIGITS = {
+            {0b111, 0b101, 0b101, 0b101, 0b111}, // 0
+            {0b010, 0b110, 0b010, 0b010, 0b111}, // 1
+            {0b111, 0b001, 0b111, 0b100, 0b111}, // 2
+            {0b111, 0b001, 0b111, 0b001, 0b111}, // 3
+            {0b101, 0b101, 0b111, 0b001, 0b001}, // 4
+            {0b111, 0b100, 0b111, 0b001, 0b111}, // 5
+            {0b111, 0b100, 0b111, 0b101, 0b111}, // 6
+            {0b111, 0b001, 0b001, 0b001, 0b001}, // 7
+            {0b111, 0b101, 0b111, 0b101, 0b111}, // 8
+            {0b111, 0b101, 0b111, 0b001, 0b111}, // 9
+    };
+
+    /** Renders a run of digit characters as scaled 8-bit block text at (x, top). */
+    private void drawPixelDigits(Graphics2D g2d, String s, int x, int top, java.awt.Color color) {
+        java.awt.Color prev = g2d.getColor();
+        g2d.setColor(color);
+        int cell = HUD_DIGIT_CELL;
+        int pen = x;
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            if (ch < '0' || ch > '9') {
+                pen += cell * 4; // blank advance for non-digits
+                continue;
+            }
+            int[] rows = PIXEL_DIGITS[ch - '0'];
+            for (int r = 0; r < rows.length; r++) {
+                int bits = rows[r];
+                for (int c = 0; c < 3; c++) {
+                    if (((bits >> (2 - c)) & 1) == 1) {
+                        g2d.fillRect(pen + c * cell, top + r * cell, cell, cell);
+                    }
+                }
+            }
+            pen += cell * 3 + cell; // digit width + one-cell spacing
+        }
+        g2d.setColor(prev);
+    }
+
+    // ------------------------------------------------------------------ //
+    // Dialogue / chat box (5x7 8-bit pixel font + contact portrait)       //
+    // ------------------------------------------------------------------ //
+
+    /**
+     * Loads the dialogue portrait: the survivor's own upper-body sprite (tile 0,0 of
+     * scientist_top.png), the same transparent top layer drawn on the on-screen character.
+     */
+    private void loadDialoguePortrait() {
+        try {
+            BufferedImage sheet = ImageIO.read(new File(Main.SPRITE_DIR + "/scientist_top.png"));
+            if (sheet == null) {
+                return;
+            }
+            int tileW = 48;
+            int tileH = 48;
+            dialoguePortrait = sheet.getSubimage(0, 0, Math.min(tileW, sheet.getWidth()),
+                    Math.min(tileH, sheet.getHeight()));
+        } catch (IOException e) {
+            System.err.println("Dialogue portrait not loaded: " + e.getMessage());
+        }
+    }
+
+    /** Click-to-advance: opens the box after the intro delay and steps through lines. */
+    public void advanceDialogue() {
+        if (dialogueTriggered && !dialogueActive) {
+            dialogueActive = true;
+            dialogueIndex = 0;
+            dialogueLineMillis = 0;
+        } else if (dialogueActive) {
+            dialogueIndex++;
+            dialogueLineMillis = 0;
+            if (dialogueIndex >= DIALOGUE_LINES.length) {
+                dialogueActive = false;
+            }
+        }
+    }
+
+    /** Drives the intro delay and the per-line typewriter/wave clocks (loop thread). */
+    private void updateDialogue(long deltaMillis) {
+        panelUptimeMillis += deltaMillis;
+        dialogueWaveMillis += deltaMillis;
+        if (!dialogueTriggered && panelUptimeMillis >= DIALOGUE_TRIGGER_MS) {
+            dialogueTriggered = true;
+            dialogueActive = true;
+            dialogueIndex = 0;
+            dialogueLineMillis = 0;
+        }
+        if (dialogueActive) {
+            dialogueLineMillis += (int) deltaMillis;
+        }
+    }
+
+    /**
+     * Draws the dialogue anchored to the bottom centre with no background box: the contact
+     * portrait (a transparent sprite) up top, the speaker name centred below it, then the
+     * line as 8-bit pixel text (typewriter reveal + a one-shot wave that settles and is done).
+     */
+    private void paintDialogueBox(Graphics2D g2d, int panelW, int panelH) {
+        if (!dialogueActive) {
+            return;
+        }
+        String speaker = DIALOGUE_LINES[dialogueIndex][0];
+        String line = DIALOGUE_LINES[dialogueIndex][1];
+
+        int cell = DIALOGUE_CELL;
+        int charAdv = 6 * cell;                 // 5-wide glyph + 1 gap
+        int boxMargin = 24;
+        int maxTextW = Math.min(panelW - 2 * boxMargin, 760);
+        int portraitH = 200;
+        int gapImageName = 26;                  // padded space between image and name
+        int gapNameText = 18;                   // padded space between name and text
+
+        java.util.List<String> wrapped = wrapPixelText(line, maxTextW, charAdv);
+        int nameH = 7 * cell;
+        int textBlockH = wrapped.size() * (8 * cell) + cell;
+        int contentH = portraitH + gapImageName + nameH + gapNameText + textBlockH;
+
+        int centerX = panelW / 2;
+        int blockTop = (panelH - boxMargin) - contentH;
+
+        // Portrait at the top, drawn as a transparent sprite (no frame box), centred.
+        if (dialoguePortrait != null) {
+            Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                    RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+            int pw = Math.round(portraitH * (dialoguePortrait.getWidth()
+                    / (float) dialoguePortrait.getHeight()));
+            int px = centerX - pw / 2;
+            g2d.drawImage(dialoguePortrait, px, blockTop, pw, portraitH, null);
+            if (prev != null) {
+                g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
+            }
+        }
+
+        // Speaker name, centred above the text. SURVIVOR (and DR. VOSS) read blue.
+        java.awt.Color nameColor = (speaker.equals("DR. VOSS") || speaker.equals("SURVIVOR"))
+                ? new java.awt.Color(120, 210, 255)
+                : new java.awt.Color(150, 255, 150);
+        int nameTop = blockTop + portraitH + gapImageName;
+        int nameW = speaker.length() * charAdv - cell;
+        drawPixelText(g2d, speaker, centerX - nameW / 2, nameTop,
+                cell, nameColor, 0, false, 0, 0);
+
+        // Dialogue text: the characters wave (slowly) while the line is being typed, then
+        // the wave damps out over {@link #DIALOGUE_WAVE_MS} once the reveal is complete.
+        int revealed = dialogueLineMillis / DIALOGUE_CHAR_MS;
+        int textTop = nameTop + nameH + gapNameText;
+        int revealDurMs = line.length() * DIALOGUE_CHAR_MS;
+        int waveElapsed = dialogueLineMillis - revealDurMs;
+        float amp;
+        if (waveElapsed < 0) {
+            amp = cell;                       // still typing: full wave
+        } else if (waveElapsed <= DIALOGUE_WAVE_MS) {
+            amp = cell * (1f - waveElapsed / (float) DIALOGUE_WAVE_MS);
+        } else {
+            amp = 0f;                          // settled: done
+        }
+        float seconds = dialogueLineMillis / 1000f;
+        int budget = revealed;
+        for (int li = 0; li < wrapped.size(); li++) {
+            String seg = wrapped.get(li);
+            int show = Math.max(0, Math.min(seg.length(), budget));
+            int lineTop = textTop + li * (8 * cell);
+            int lineW = seg.length() * charAdv - cell;
+            int lineX = centerX - lineW / 2;
+            drawPixelTextWavy(g2d, seg, lineX, lineTop, cell,
+                    new java.awt.Color(236, 240, 248), show, seconds, li, amp);
+            budget -= seg.length();
+            if (budget < 0) {
+                break;
+            }
+        }
+    }
+
+    /** Wraps text into lines whose pixel width fits {@code maxWidthPx}. */
+    private java.util.List<String> wrapPixelText(String text, int maxWidthPx, int charAdv) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        String[] words = text.split(" ");
+        StringBuilder cur = new StringBuilder();
+        for (String w : words) {
+            String attempt = cur.length() == 0 ? w : cur + " " + w;
+            if (attempt.length() * charAdv <= maxWidthPx || cur.length() == 0) {
+                cur.setLength(0);
+                cur.append(attempt);
+            } else {
+                out.add(cur.toString());
+                cur.setLength(0);
+                cur.append(w);
+            }
+        }
+        if (cur.length() > 0) {
+            out.add(cur.toString());
+        }
+        return out;
+    }
+
+    /**
+     * Draws {@code s} as 5x7 pixel-font block text starting at (x, top). Each visible
+     * character is offset vertically by a travelling sine whose amplitude {@code amp} (in
+     * screen px) is driven externally so the wave runs once and then settles flat; {@code
+     * maxChars} limits how many characters are drawn (typewriter reveal).
+     */
+    private void drawPixelTextWavy(Graphics2D g2d, String s, int x, int top, int cell,
+                                   java.awt.Color color, int maxChars, float seconds, int lineIdx,
+                                   float amp) {
+        int pen = x;
+        int n = Math.min(s.length(), maxChars);
+        for (int i = 0; i < n; i++) {
+            char ch = s.charAt(i);
+            if (ch != ' ') {
+                int dy = (int) Math.round(Math.sin(seconds * 2f + i * 0.5f + lineIdx * 1.0f) * amp);
+                drawGlyph(g2d, ch, pen, top + dy, cell, color);
+            }
+            pen += 6 * cell;
+        }
+    }
+
+    /** Straight (non-wavy) pixel text used for the speaker name. */
+    private void drawPixelText(Graphics2D g2d, String s, int x, int top, int cell,
+                               java.awt.Color color, int unused1, boolean unused2,
+                               int unused3, int unused4) {
+        int pen = x;
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            if (ch != ' ') {
+                drawGlyph(g2d, ch, pen, top, cell, color);
+            }
+            pen += 6 * cell;
+        }
+    }
+
+    /** Stamps a single 5x7 glyph (low 5 bits per row = pixels left-to-right). */
+    private void drawGlyph(Graphics2D g2d, char ch, int x, int top, int cell,
+                           java.awt.Color color) {
+        int[] rows = pixelFontRows(Character.toUpperCase(ch));
+        java.awt.Color prev = g2d.getColor();
+        g2d.setColor(color);
+        for (int r = 0; r < 7; r++) {
+            int bits = rows[r];
+            for (int c = 0; c < 5; c++) {
+                if (((bits >> (4 - c)) & 1) == 1) {
+                    g2d.fillRect(x + c * cell, top + r * cell, cell, cell);
+                }
+            }
+        }
+        g2d.setColor(prev);
+    }
+
+    /** Returns the 7 row-bitmaps (low 5 bits used) for a glyph; blank for unknown chars. */
+    private static int[] pixelFontRows(char ch) {
+        switch (ch) {
+            case 'A': return new int[]{14,17,17,31,17,17,17};
+            case 'B': return new int[]{30,17,17,30,17,17,30};
+            case 'C': return new int[]{14,17,16,16,16,17,14};
+            case 'D': return new int[]{28,18,17,17,17,18,28};
+            case 'E': return new int[]{31,16,16,30,16,16,31};
+            case 'F': return new int[]{31,16,16,30,16,16,16};
+            case 'G': return new int[]{14,17,16,23,17,17,15};
+            case 'H': return new int[]{17,17,17,31,17,17,17};
+            case 'I': return new int[]{31,4,4,4,4,4,31};
+            case 'J': return new int[]{7,2,2,2,2,18,12};
+            case 'K': return new int[]{17,18,20,24,20,18,17};
+            case 'L': return new int[]{16,16,16,16,16,16,31};
+            case 'M': return new int[]{17,27,21,21,17,17,17};
+            case 'N': return new int[]{17,25,21,19,17,17,17};
+            case 'O': return new int[]{14,17,17,17,17,17,14};
+            case 'P': return new int[]{30,17,17,30,16,16,16};
+            case 'Q': return new int[]{14,17,17,17,21,18,13};
+            case 'R': return new int[]{30,17,17,30,20,18,17};
+            case 'S': return new int[]{15,16,16,14,1,1,30};
+            case 'T': return new int[]{31,4,4,4,4,4,4};
+            case 'U': return new int[]{17,17,17,17,17,17,14};
+            case 'V': return new int[]{17,17,17,17,17,10,4};
+            case 'W': return new int[]{17,17,17,21,21,27,17};
+            case 'X': return new int[]{17,17,10,4,10,17,17};
+            case 'Y': return new int[]{17,17,10,4,4,4,4};
+            case 'Z': return new int[]{31,1,2,4,8,16,31};
+            case '0': return new int[]{14,17,19,21,25,17,14};
+            case '1': return new int[]{4,12,4,4,4,4,14};
+            case '2': return new int[]{14,17,1,6,8,16,31};
+            case '3': return new int[]{31,2,4,2,1,17,14};
+            case '4': return new int[]{2,6,10,18,31,2,2};
+            case '5': return new int[]{31,16,30,1,1,17,14};
+            case '6': return new int[]{6,8,16,30,17,17,14};
+            case '7': return new int[]{31,1,2,4,8,8,8};
+            case '8': return new int[]{14,17,17,14,17,17,14};
+            case '9': return new int[]{14,17,17,15,1,2,12};
+            case '.': return new int[]{0,0,0,0,0,4,4};
+            case ',': return new int[]{0,0,0,0,4,4,8};
+            case '!': return new int[]{4,4,4,4,4,0,4};
+            case '?': return new int[]{14,17,1,6,4,0,4};
+            case '\'': return new int[]{4,4,0,0,0,0,0};
+            case '-': return new int[]{0,0,0,31,0,0,0};
+            case ':': return new int[]{0,4,4,0,4,4,0};
+            default:  return new int[]{0,0,0,0,0,0,0};
         }
     }
 
