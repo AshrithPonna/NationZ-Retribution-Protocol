@@ -2084,6 +2084,7 @@ class GamePanel extends JPanel implements Runnable {
     private static final int INTRO_ZOMBIE_DELAY_MS = 2000; // after first prompt
     private static final int INTRO_GRACE_MS = 0;           // game starts right after the last line
     private static final int DIALOGUE_HOLD_MS = 2400;      // linger after a line is revealed
+    private static final int DIALOGUE_FADE_IN_MS = 600;    // first-line fade-in (new conversation)
     private static final int DIALOGUE_FADE_OUT_MS = 700;   // last-line fade-out tail
 
     /**
@@ -3795,23 +3796,24 @@ class GamePanel extends JPanel implements Runnable {
         String speaker = dscript[dialogueIndex][0];
         String line = dscript[dialogueIndex][1];
 
-        // Last line of the active script fades out over its final beat instead of vanishing
-        // (shared by the intro and the death→reanimate dialogue, which reuse this renderer).
+        // The dialogue box fades in when a conversation begins and fades out when it ends,
+        // instead of popping on/off. Fade-in applies to the FIRST line of a script (the
+        // intro after its lead-in pause, and each new death→reanimate conversation/return
+        // beat after its own pause); fade-out applies to the LAST line. Both reuse this one
+        // renderer, so the same easing covers every scripted conversation.
         java.awt.Composite baseComposite = g2d.getComposite();
         int hold = (deathPhase != DeathPhase.NONE) ? DEATH_LINE_HOLD_MS : DIALOGUE_HOLD_MS;
         int totalLineMs = line.length() * DIALOGUE_CHAR_MS + hold;
+        float boxAlpha = 1f;
+        if (dialogueIndex == 0) {
+            boxAlpha *= clamp01(dialogueLineMillis / (float) DIALOGUE_FADE_IN_MS);
+        }
         if (dialogueIndex == dscript.length - 1 && totalLineMs > DIALOGUE_FADE_OUT_MS) {
-            int fadeStart = totalLineMs - DIALOGUE_FADE_OUT_MS;
-            if (dialogueLineMillis > fadeStart) {
-                float fa = (totalLineMs - dialogueLineMillis) / (float) DIALOGUE_FADE_OUT_MS;
-                if (fa < 0f) {
-                    fa = 0f;
-                } else if (fa > 1f) {
-                    fa = 1f;
-                }
-                g2d.setComposite(java.awt.AlphaComposite.getInstance(
-                        java.awt.AlphaComposite.SRC_OVER, fa));
-            }
+            boxAlpha *= clamp01((totalLineMs - dialogueLineMillis) / (float) DIALOGUE_FADE_OUT_MS);
+        }
+        if (boxAlpha < 1f) {
+            g2d.setComposite(java.awt.AlphaComposite.getInstance(
+                    java.awt.AlphaComposite.SRC_OVER, boxAlpha));
         }
 
         int cell = DIALOGUE_CELL;
@@ -4768,6 +4770,14 @@ class GamePanel extends JPanel implements Runnable {
     private static float easeOut(float t) {
         float inv = 1f - t;
         return 1f - inv * inv * inv;
+    }
+
+    /** Clamps {@code v} into the [0,1] range. */
+    private static float clamp01(float v) {
+        if (v < 0f) {
+            return 0f;
+        }
+        return v > 1f ? 1f : v;
     }
 
     public BufferedImage getMapImage() {
