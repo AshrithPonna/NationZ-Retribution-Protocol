@@ -1951,6 +1951,30 @@ class GamePanel extends JPanel implements Runnable {
     private volatile double camY = 0.0;
     private int introFocus = 0;                     // loop-thread only
 
+    /**
+     * Post-intro "Wave One" title card. It fires the instant gameplay begins (the same
+     * beat the camera zooms back out): a big wavy "Wave One: The Apocalypse" banner
+     * holds for {@link #WAVE_BANNER_MS} with a decaying screen shake on the world, then
+     * cross-fades into a {@link #WAVE_COUNTDOWN_MS} countdown timer with a looping
+     * hourglass (TimeAsset.png, 15 tiles of 42x42) to its left. The banner text waves
+     * continuously; the countdown waves once and settles. Both are centred in the top
+     * portion of the screen and fade out at the end. {@code waveOverlayMillis} is
+     * loop-thread only; {@code shakeX/Y} are read by paint, hence {@code volatile}.
+     */
+    private static final int WAVE_BANNER_MS = 5000;     // banner hold + shake window
+    private static final int WAVE_COUNTDOWN_MS = 45000; // 45 s timer after the banner
+    private static final int WAVE_FADE_MS = 600;        // cross-fade / fade-out
+    private static final int WAVE_BANNER_CELL = 6;      // big banner text
+    private static final int WAVE_COUNT_CELL = 4;       // smaller countdown text
+    private static final int WAVE_SETTLE_MS = 1200;     // countdown one-shot wave settle
+    private static final int HOURGLASS_MS = 90;         // per-frame time of the hourglass loop
+    private static final int HOURGLASS_DRAW = 52;       // screen px size of the hourglass tile
+    private volatile boolean waveOverlayActive = false;
+    private long waveOverlayMillis = 0;                 // loop-thread only
+    private volatile int shakeX = 0;
+    private volatile int shakeY = 0;
+    private final java.util.List<BufferedImage> hourglassFrames = new java.util.ArrayList<>();
+
     public GamePanel(String mapPath, Player player) {
         this(mapPath, new Dimension(1100, 850), player, null);
     }
@@ -2030,6 +2054,33 @@ class GamePanel extends JPanel implements Runnable {
         loadHealthBar();
         loadCoinFrames();
         loadDialoguePortrait();
+        loadHourglassFrames();
+    }
+
+    /**
+     * Loads the looping hourglass animation from TimeAsset.png (630x42 = 15 tiles of
+     * 42x42 in a single row). Best-effort: if the file is missing the countdown still
+     * shows, just without the hourglass beside it.
+     */
+    private void loadHourglassFrames() {
+        try {
+            BufferedImage strip = ImageIO.read(new File(Main.SPRITE_DIR + "/TimeAsset.png"));
+            if (strip == null) {
+                return;
+            }
+            int tile = strip.getHeight(); // square 42x42 tiles
+            int frames = strip.getWidth() / tile;
+            for (int i = 0; i < frames; i++) {
+                BufferedImage f = new BufferedImage(tile, tile, BufferedImage.TYPE_INT_ARGB);
+                Graphics2D g = f.createGraphics();
+                g.drawImage(strip, 0, 0, tile, tile,
+                        i * tile, 0, (i + 1) * tile, tile, null);
+                g.dispose();
+                hourglassFrames.add(f);
+            }
+        } catch (IOException e) {
+            System.err.println("Hourglass strip not loaded: " + e.getMessage());
+        }
     }
 
     /**
@@ -2123,6 +2174,7 @@ class GamePanel extends JPanel implements Runnable {
         }
         updateDialogue(deltaMillis);
         updateCamera(deltaMillis);
+        updateWaveOverlay(deltaMillis);
     }
 
     /**
@@ -2152,6 +2204,37 @@ class GamePanel extends JPanel implements Runnable {
         camZoom += (targetZoom - camZoom) * k;
         camX += (targetX - camX) * k;
         camY += (targetY - camY) * k;
+    }
+
+    /**
+     * Advances the Wave One title-card clock and drives the world screen-shake. The
+     * shake is strongest the instant the camera pulls out (start of the banner) and
+     * decays over the {@link #WAVE_BANNER_MS} hold using two incommensurate sines so it
+     * reads as a violent but deterministic rattle rather than a uniform wobble. Once the
+     * banner hands off to the countdown the shake is fully settled (zero).
+     */
+    private void updateWaveOverlay(long deltaMillis) {
+        if (!waveOverlayActive) {
+            return;
+        }
+        waveOverlayMillis += deltaMillis;
+        long total = WAVE_BANNER_MS + WAVE_COUNTDOWN_MS + WAVE_FADE_MS;
+        if (waveOverlayMillis >= total) {
+            waveOverlayActive = false;
+            shakeX = 0;
+            shakeY = 0;
+            return;
+        }
+        if (waveOverlayMillis < WAVE_BANNER_MS) {
+            float prog = waveOverlayMillis / (float) WAVE_BANNER_MS; // 0 -> 1
+            double amp = 16.0 * (1.0 - prog);                        // decay through hold
+            double t = waveOverlayMillis;
+            shakeX = (int) Math.round(Math.sin(t * 0.09) * amp + Math.sin(t * 0.037) * amp * 0.5);
+            shakeY = (int) Math.round(Math.sin(t * 0.121 + 1.3) * amp * 0.7);
+        } else {
+            shakeX = 0;
+            shakeY = 0;
+        }
     }
 
     private BufferedImage loadMap(String path) {
@@ -2557,8 +2640,10 @@ class GamePanel extends JPanel implements Runnable {
         double cy = viewH < imgH
                 ? Math.max(viewH / 2, Math.min(imgH - viewH / 2, camY))
                 : imgH / 2.0;
-        offsetX = (int) Math.round(panelW / 2.0 - cx * scale);
-        offsetY = (int) Math.round(panelH / 2.0 - cy * scale);
+        // The Wave One shake nudges only the world transform (not the HUD/overlays), so
+        // the scene rattles while the title card holds.
+        offsetX = (int) Math.round(panelW / 2.0 - cx * scale) + shakeX;
+        offsetY = (int) Math.round(panelH / 2.0 - cy * scale) + shakeY;
 
         g2d.drawImage(mapImage, offsetX, offsetY, drawW, drawH, null);
         // Draw zombies that are NOT mid-swing first (behind the player), then the
@@ -2613,7 +2698,99 @@ class GamePanel extends JPanel implements Runnable {
         }
         // Dialogue/chat box (portrait + wavy 8-bit text) on top of the HUD.
         paintDialogueBox(g2d, panelW, panelH);
+        // Wave One title card + countdown (drawn above everything, centred top).
+        paintWaveOverlay(g2d, panelW, panelH);
         g2d.dispose();
+    }
+
+    /**
+     * Draws the Wave One title card: first a big continuous-wave "Wave One: The
+     * Apocalypse" banner, then a cross-fade into a smaller, centred 45 s countdown with
+     * a looping hourglass immediately to its left. All text uses the same 8-bit pixel
+     * font as the dialogue. The banner waves for its whole hold; the countdown waves
+     * once on reveal then settles flat.
+     */
+    private void paintWaveOverlay(Graphics2D g2d, int panelW, int panelH) {
+        if (!waveOverlayActive) {
+            return;
+        }
+        long t = waveOverlayMillis;
+
+        // ----- Banner phase (continuous wave, centred top) -----
+        if (t < WAVE_BANNER_MS) {
+            float a = (int) Math.min(1f, t / (float) WAVE_FADE_MS)
+                    * Math.min(1f, (WAVE_BANNER_MS - t) / (float) WAVE_FADE_MS);
+            if (a > 0f) {
+                int cell = WAVE_BANNER_CELL;
+                int charAdv = 6 * cell;
+                int maxW = Math.min(panelW - 40, 900);
+                java.util.List<String> lines = wrapPixelText("Wave One: The Apocalypse", maxW, charAdv);
+                int lineH = 8 * cell;
+                int centerY = (int) (panelH * 0.16);
+                int blockTop = centerY - (lines.size() * lineH) / 2;
+                float seconds = t / 1000f;
+                float amp = cell * 1.15f; // continuous, never settles
+                java.awt.Color col = new java.awt.Color(255, 150, 60, (int) (255 * a));
+                for (int li = 0; li < lines.size(); li++) {
+                    String seg = lines.get(li);
+                    int lineW = seg.length() * charAdv - cell;
+                    int lineX = panelW / 2 - lineW / 2;
+                    drawPixelTextWavy(g2d, seg, lineX, blockTop + li * lineH, cell,
+                            col, seg.length(), seconds, li, amp);
+                }
+            }
+        }
+
+        // ----- Countdown phase (45 s, one-shot wave, hourglass on the left) -----
+        long cd = t - WAVE_BANNER_MS;
+        if (cd >= 0 && cd <= WAVE_COUNTDOWN_MS + WAVE_FADE_MS) {
+            float a = Math.min(1f, cd / (float) WAVE_FADE_MS)
+                    * Math.min(1f, (WAVE_COUNTDOWN_MS + WAVE_FADE_MS - cd) / (float) WAVE_FADE_MS);
+            if (a > 0f) {
+                int cell = WAVE_COUNT_CELL;
+                int charAdv = 6 * cell;
+                int remaining = (int) Math.max(0, Math.ceil((WAVE_COUNTDOWN_MS - cd) / 1000.0));
+                String txt = Integer.toString(remaining);
+                int cdW = txt.length() * charAdv - cell;
+                int gap = 16;
+                int groupW = HOURGLASS_DRAW + gap + cdW;
+                int startX = panelW / 2 - groupW / 2;
+                int centerY = (int) (panelH * 0.16);
+
+                // One-shot wave: full at reveal, damps to flat over WAVE_SETTLE_MS.
+                float settle = Math.min(1f, cd / (float) WAVE_SETTLE_MS);
+                float amp = cell * (1f - settle);
+                float seconds = cd / 1000f;
+                java.awt.Color col = new java.awt.Color(120, 220, 255, (int) (255 * a));
+                int glyphH = 7 * cell;
+                int textTop = centerY - glyphH / 2;
+                drawPixelTextWavy(g2d, txt, startX + HOURGLASS_DRAW + gap, textTop, cell,
+                        col, txt.length(), seconds, 0, amp);
+
+                // Looping hourglass immediately to the left, vertically centred.
+                if (!hourglassFrames.isEmpty()) {
+                    Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+                    g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                            RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+                    int frame = (int) ((cd / HOURGLASS_MS) % hourglassFrames.size());
+                    int hgX = startX;
+                    int hgY = centerY - HOURGLASS_DRAW / 2;
+                    // Apply the same fade to the sprite via a translucent copy.
+                    if (a >= 0.999f) {
+                        g2d.drawImage(hourglassFrames.get(frame), hgX, hgY,
+                                HOURGLASS_DRAW, HOURGLASS_DRAW, null);
+                    } else {
+                        java.awt.image.RescaleOp op = new java.awt.image.RescaleOp(
+                                new float[] { 1f, 1f, 1f, a }, new float[] { 0f, 0f, 0f, 0f }, null);
+                        g2d.drawImage(op.filter(hourglassFrames.get(frame), null),
+                                hgX, hgY, HOURGLASS_DRAW, HOURGLASS_DRAW, null);
+                    }
+                    if (prev != null) {
+                        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
+                    }
+                }
+            }
+        }
     }
 
     /**
@@ -2903,6 +3080,9 @@ class GamePanel extends JPanel implements Runnable {
                 input.setLocked(false);
                 releaseEnemyWave();
                 introFocus = 0; // zoom back out to the normal wide play view
+                // Fire the "Wave One" title card + screen shake as the camera pulls out.
+                waveOverlayActive = true;
+                waveOverlayMillis = 0;
             }
         }
     }
@@ -2958,17 +3138,18 @@ class GamePanel extends JPanel implements Runnable {
         int centerX = panelW / 2;
         int blockTop = (panelH - boxMargin) - contentH;
 
-        // Portrait drawn as a transparent sprite (no frame box), centred on map pixel
-        // (960, 1327) and transformed to screen with the same scale/offset as the world.
-        // Hidden while ??? / ZOMBIE lines are on screen (only the survivor shows a portrait).
+        // Survivor portrait, drawn in SCREEN space as the top of the dialogue block so
+        // it stays glued to the text regardless of the cinematic camera zoom/pan (the
+        // earlier world-space anchor scrolled off-screen once the camera closed in on
+        // the player). Only the survivor's lines show a portrait; ??? / ZOMBIE do not.
         if (dialoguePortrait != null && speaker.equals("SURVIVOR")) {
             Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
             g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
                     RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
             int pw = Math.round(portraitH * (dialoguePortrait.getWidth()
                     / (float) dialoguePortrait.getHeight()));
-            int scx = offsetX + (int) Math.round(960 * scale);
-            int scy = offsetY + (int) Math.round(1327 * scale);
+            int scx = centerX;
+            int scy = blockTop + portraitH / 2;
             g2d.drawImage(dialoguePortrait, scx - pw / 2, scy - portraitH / 2, pw, portraitH, null);
             if (prev != null) {
                 g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
