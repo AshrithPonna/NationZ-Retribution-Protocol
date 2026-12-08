@@ -2725,8 +2725,9 @@ class GamePanel extends JPanel implements Runnable {
 
         int centerX = panelW / 2;
         int blockTop = (panelH - boxMargin) - contentH;
+        int imageDrop = 110;                     // pushes the sprite icon well down toward the name
 
-        // Portrait at the top, drawn as a transparent sprite (no frame box), centred.
+        // Portrait drawn as a transparent sprite (no frame box), centred and shifted down.
         if (dialoguePortrait != null) {
             Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
             g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
@@ -2734,7 +2735,7 @@ class GamePanel extends JPanel implements Runnable {
             int pw = Math.round(portraitH * (dialoguePortrait.getWidth()
                     / (float) dialoguePortrait.getHeight()));
             int px = centerX - pw / 2;
-            g2d.drawImage(dialoguePortrait, px, blockTop, pw, portraitH, null);
+            g2d.drawImage(dialoguePortrait, px, blockTop + imageDrop, pw, portraitH, null);
             if (prev != null) {
                 g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
             }
