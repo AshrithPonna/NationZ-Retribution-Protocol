@@ -581,13 +581,19 @@ class Player {
         }
         updateSparks(deltaMillis);
 
-        // Drive the on-death body flicker: advance the clock and count down the
-        // ~2s window. While dead, the player takes no further input.
-        if (dead) {
+        // Drive any active body flicker (on-death collapse OR revive reanimation) so the
+        // sprite pulses for its window. Ticks independently of the dead flag so a revived
+        // (alive) player still flickers for the revive window.
+        if (flickerMillis > 0) {
             flickerClock += deltaMillis;
-            if (flickerMillis > 0) {
-                flickerMillis -= (int) deltaMillis;
+            flickerMillis -= (int) deltaMillis;
+            if (flickerMillis < 0) {
+                flickerMillis = 0;
             }
+        }
+
+        // While dead, the player takes no further input.
+        if (dead) {
             return;
         }
 
@@ -694,8 +700,8 @@ class Player {
         // On-death body flicker: pulse the sprite's alpha for a couple of seconds so
         // the corpse blinks before settling fully visible. After the window it is
         // drawn solid.
-        if (dead && flickerMillis > 0) {
-            // ~10 Hz on/off pulse while flickering.
+        if (flickerMillis > 0) {
+            // ~10 Hz on/off pulse while flickering (on death collapse or revive).
             boolean visible = (flickerClock / 100L) % 2 == 0;
             if (!visible) {
                 return;
@@ -963,6 +969,23 @@ class Player {
     /** Remaining time (ms) of the on-death body flicker (>0 while the corpse blinks). */
     public int getDeathFlickerMillis() {
         return flickerMillis;
+    }
+
+    /**
+     * Reanimates a dead survivor: clears the death flag, restores the given health, and
+     * starts a body flicker of {@code flickerMs} so the sprite pulses back into view.
+     * Resets transient combat/movement state so the revived character starts clean.
+     */
+    public void revive(int newHealth, int flickerMs) {
+        dead = false;
+        health = Math.max(1, Math.min(MAX_HEALTH, newHealth));
+        attacking = false;
+        blocking = false;
+        hurting = false;
+        moving = false;
+        attackJustStarted = false;
+        flickerMillis = Math.max(0, flickerMs);
+        flickerClock = 0;
     }
 
     /** True (once) if a hit just landed this frame; consumed by the game loop. */
@@ -1819,9 +1842,10 @@ class GamePanel extends JPanel implements Runnable {
      */
     private SpriteSheet enemySheet;
     /**
-     * Spawn points (map px). Only the first {@link #waveSlotsActive} are live at once; the
-     * rest stay dark until Wave One escalates and turns them on. Point 0 is the intro
-     * zombie's spot and point 1 the second of the opening pair.
+     * Spawn points (map px). The time-based Wave One director
+     * ({@link #updateWaveSpawns}) drops zombies into whichever of these are currently free,
+     * never exceeding {@link #WAVE_MAX_ACTIVE} alive at once. Point 0 is the intro zombie's
+     * spot.
      */
     private int[][] enemySpawns = {
             { 376, 702 }, { 1356, 579 },
@@ -1832,20 +1856,24 @@ class GamePanel extends JPanel implements Runnable {
     private static final int ENEMY_RESPAWN_DELAY = 1200;
 
     /**
-     * Wave One escalation, measured in how many zombies are alive AT ONCE. The wave opens
-     * with the scripted pair; once the player has cleared them ({@link #waveKills} reaches
-     * {@link #WAVE_ESCALATE_AFTER_KILLS}), a fresh spawn point comes online every
-     * {@link #WAVE_SPAWN_INTERVAL_MS}, each one also refilling when its zombie dies — so the
-     * crowd steadily grows. It is deliberately capped at {@link #WAVE_MAX_ACTIVE} because
-     * this is only the first wave and must not overwhelm the player.
+     * Wave One is a TIME-BASED spawn director (not kill-gated). After the scripted intro
+     * beat, fresh zombies drop into random free spawn points on a fixed cadence: one every
+     * {@link #WAVE_SPAWN_EVERY_MS} for the first {@link #WAVE_RUSH_AT_MS} of play, then
+     * {@link #WAVE_RUSH_SPAWN_COUNT} every {@link #WAVE_RUSH_EVERY_MS} (i.e. "2 every 3
+     * seconds"). The horde is capped at {@link #WAVE_MAX_ACTIVE} alive at once so the first
+     * wave ramps up without ever overwhelming the player.
      */
-    private static final int WAVE_ESCALATE_AFTER_KILLS = 2;
-    private static final int WAVE_SPAWN_INTERVAL_MS = 13000;
     private static final int WAVE_MAX_ACTIVE = 6;
-    /** How many spawn points are currently allowed to hold zombies. */
-    private int waveSlotsActive = 2;
+    private static final int WAVE_SPAWN_EVERY_MS = 5000;   // phase 1: 1 zombie / 5 s
+    private static final int WAVE_RUSH_AT_MS = 30000;      // phase 2 kicks in after 30 s
+    private static final int WAVE_RUSH_EVERY_MS = 3000;    // phase 2 cadence: every 3 s
+    private static final int WAVE_RUSH_SPAWN_COUNT = 2;    // phase 2 batch: 2 zombies
     private int waveKills = 0;
-    private int waveEscalateTimer = 0;
+    /** ms since the player took control, and the countdown to the next director spawn. */
+    private int waveElapsedMillis = 0;
+    private int waveSpawnTimerMillis = 0;
+    /** Rotates which free spawn point the next zombie drops into, so they spread out. */
+    private int waveSpawnCursor = 0;
 
     /** Hard ceiling on live slots, never more than the number of spawn points available. */
     private int waveActiveCap() {
@@ -2069,7 +2097,7 @@ class GamePanel extends JPanel implements Runnable {
     private static final int BTN_FADE_MS = 500;        // per-button fade duration
     private static final int BUNNY_FRAME_MS = 160;     // per-frame of the idle loop
     private static final int WALK_FRAME_MS = 80;       // per-frame of the walk loop (fast legs)
-    private static final int TRANSITION_MS = 900;      // fade-to-black handoff
+    private static final int TRANSITION_MS = 1400;     // title→world vertical slide
 
     public GamePanel(String mapPath, Player player) {
         this(mapPath, new Dimension(1100, 850), player, null);
@@ -2533,15 +2561,14 @@ class GamePanel extends JPanel implements Runnable {
                         if (e.isGone()) {
                             coins.add(new CoinPickup(e.getX(), e.getY()));
                             enemySlots[i] = null;
-                            respawnTimers[i] = ENEMY_RESPAWN_DELAY;
+                            respawnTimers[i] = -2; // slot is free; the director may refill it
                             waveKills++;
                         }
                     }
                     resolveMelee();
                     resolveBlock();
                     updateCoins(deltaMillis);
-                    updateEnemyRespawn(deltaMillis);
-                    updateWaveEscalation(deltaMillis);
+                    updateWaveSpawns(deltaMillis);
                     updateHealthSparkle(deltaMillis);
                 }
                 tickOverlays(deltaMillis);
@@ -2794,9 +2821,19 @@ class GamePanel extends JPanel implements Runnable {
     @Override
     protected void paintComponent(Graphics g) {
         super.paintComponent(g);
-        // Before the handoff completes we render the title screen (or one of its
-        // sub-views) full-frame instead of the world. TRANSITION keeps drawing the
-        // title with a growing black wash, so gameplay fades in from black.
+        int panelW = getWidth();
+        int panelH = getHeight();
+
+        // Slide transition: the title pushes DOWN and out while the world pushes DOWN
+        // into view from above, so it reads as the camera rising up into the map. When
+        // the slide completes, the loop hands off to the intro cinematic, which zooms in.
+        if (state == GameState.TRANSITION) {
+            Graphics2D tg = (Graphics2D) g.create();
+            paintTransition(tg, panelW, panelH);
+            tg.dispose();
+            return;
+        }
+        // Title and its sub-views render full-frame instead of the world.
         if (state != GameState.PLAYING) {
             Graphics2D tg = (Graphics2D) g.create();
             paintTitleScreen(tg);
@@ -2807,6 +2844,41 @@ class GamePanel extends JPanel implements Runnable {
             return;
         }
         Graphics2D g2d = (Graphics2D) g.create();
+        paintWorldScene(g2d, panelW, panelH);
+
+        // Screen-space damage feedback: a red edge outline that flashes on each hit and a
+        // redder vignette/tone as health drops. Drawn over the scene but under the HUD.
+        if (player != null) {
+            paintDamageVignette(g2d, panelW, panelH);
+        }
+        // On-death semi-transparent red screen with the centered heart-pop animation.
+        if (player != null && deathOverlayMillis > 0) {
+            paintDeathScreen(g2d, panelW, panelH);
+        }
+
+        // Health bar HUD (top-right, padded). Drawn above the red overlays so it stays
+        // legible, but the vignette still tints the scene around it.
+        if (player != null) {
+            paintHealthBar(g2d, panelW);
+            paintHudIndicators(g2d, panelW);
+        }
+
+        if (showCoords) {
+            paintCoordOverlay(g2d, panelW, panelH);
+        }
+        // Dialogue/chat box (portrait + wavy 8-bit text) on top of the HUD.
+        paintDialogueBox(g2d, panelW, panelH);
+        // Wave One title card + countdown (drawn above everything, centred top).
+        paintWaveOverlay(g2d, panelW, panelH);
+        g2d.dispose();
+    }
+
+    /**
+     * Draws the world (map, survivor, zombies, blood, FX, coins) with the cinematic
+     * camera transform applied. Shared by the {@link GameState#PLAYING} frame and the
+     * {@link #paintTransition} slide, so the exact same scene comes into view.
+     */
+    private void paintWorldScene(Graphics2D g2d, int panelW, int panelH) {
         // While the cinematic camera is zoomed in, scale with NEAREST_NEIGHBOR so the
         // pixel-art map and sprites stay crisp and blocky instead of blurring; when at
         // (or near) the fit-to-panel view, keep smooth BILINEAR downscaling.
@@ -2817,8 +2889,6 @@ class GamePanel extends JPanel implements Runnable {
         g2d.setRenderingHint(RenderingHints.KEY_RENDERING,
                 RenderingHints.VALUE_RENDER_QUALITY);
 
-        int panelW = getWidth();
-        int panelH = getHeight();
         int imgW = mapImage.getWidth();
         int imgH = mapImage.getHeight();
 
@@ -2874,32 +2944,33 @@ class GamePanel extends JPanel implements Runnable {
         paintHealthSparkle(g2d);
         // Coin pickups lie on the floor: drawn over the scene, under the FX/HUD.
         drawCoins(g2d);
+    }
 
-        // Screen-space damage feedback: a red edge outline that flashes on each hit and a
-        // redder vignette/tone as health drops. Drawn over the scene but under the HUD.
-        if (player != null) {
-            paintDamageVignette(g2d, panelW, panelH);
-        }
-        // On-death semi-transparent red screen with the centered heart-pop animation.
-        if (player != null && deathOverlayMillis > 0) {
-            paintDeathScreen(g2d, panelW, panelH);
-        }
+    /**
+     * Vertical push from title to world: both panels travel DOWNWARD together
+     * (title exits off the bottom, world enters from the top) so the viewport reads
+     * as moving UP into the map. The world is shown wide (camZoom == 1); the intro
+     * cinematic eases the zoom-in once {@code TRANSITION_MS} elapses.
+     */
+    private void paintTransition(Graphics2D g2d, int panelW, int panelH) {
+        g2d.setColor(new java.awt.Color(7, 8, 14));
+        g2d.fillRect(0, 0, panelW, panelH);
 
-        // Health bar HUD (top-right, padded). Drawn above the red overlays so it stays
-        // legible, but the vignette still tints the scene around it.
-        if (player != null) {
-            paintHealthBar(g2d, panelW);
-            paintHudIndicators(g2d, panelW);
-        }
+        float p = Math.min(1f, transitionMillis / (float) TRANSITION_MS);
+        float e = p * p * (3f - 2f * p);          // smoothstep: ease in and out
+        int slide = Math.round(panelH * e);
 
-        if (showCoords) {
-            paintCoordOverlay(g2d, panelW, panelH);
-        }
-        // Dialogue/chat box (portrait + wavy 8-bit text) on top of the HUD.
-        paintDialogueBox(g2d, panelW, panelH);
-        // Wave One title card + countdown (drawn above everything, centred top).
-        paintWaveOverlay(g2d, panelW, panelH);
-        g2d.dispose();
+        // World slides down into view from above.
+        Graphics2D wg = (Graphics2D) g2d.create();
+        wg.translate(0, slide - panelH);
+        paintWorldScene(wg, panelW, panelH);
+        wg.dispose();
+
+        // Title slides down and out below it (frozen: titleMillis no longer advances).
+        Graphics2D tg = (Graphics2D) g2d.create();
+        tg.translate(0, slide);
+        paintTitleMain(tg, panelW, panelH);
+        tg.dispose();
     }
 
     /**
@@ -3069,65 +3140,76 @@ class GamePanel extends JPanel implements Runnable {
         this.enemySpawns = spawns;
         this.enemySlots = new Enemy[spawns.length];
         this.respawnTimers = new int[spawns.length];
-        // The wave reopens with just the scripted pair live; the rest escalate in later.
-        this.waveSlotsActive = Math.min(2, spawns.length);
+        // Time-based director state, armed when the player takes control.
         this.waveKills = 0;
-        this.waveEscalateTimer = 0;
-        // Deferred by design: the intro cinematic populates these. One zombie is dropped
-        // in on the ZOMBIE line (spawnIntroZombie) and the rest of the wave releases when
-        // the player takes control (releaseEnemyWave). Slots start empty (-2 = armed, empty).
+        this.waveElapsedMillis = 0;
+        this.waveSpawnTimerMillis = WAVE_SPAWN_EVERY_MS; // first director spawn is a full beat out
+        this.waveSpawnCursor = 0;
+        // Deferred by design: the intro cinematic drops a zombie on the ZOMBIE line and the
+        // scripted opening pair releases when the player takes control; from there the
+        // director ({@link #updateWaveSpawns}) paces new spawns. -2 marks a free slot.
         for (int i = 0; i < spawns.length; i++) {
             respawnTimers[i] = -2;
         }
     }
 
+    /** Number of zombies currently alive. */
+    private int liveEnemyCount() {
+        int n = 0;
+        for (Enemy e : enemySlots) {
+            if (e != null) {
+                n++;
+            }
+        }
+        return n;
+    }
+
     /**
-     * Advances each EMPTY but currently-active slot's independent respawn countdown; when
-     * a timer elapses a fresh zombie drops in at that slot's own spawn point. Slots beyond
-     * {@link #waveSlotsActive} stay dark (-2) until Wave One escalates and turns them on.
+     * Places one zombie into the next free spawn point (round-robin from
+     * {@link #waveSpawnCursor} so they spread out), if the horde is under the live cap.
      */
-    private void updateEnemyRespawn(long deltaMillis) {
-        if (enemySheet == null) {
+    private void spawnZombie() {
+        int cap = waveActiveCap();
+        if (liveEnemyCount() >= cap) {
             return;
         }
-        for (int i = 0; i < enemySlots.length; i++) {
-            if (i >= waveSlotsActive) {
-                respawnTimers[i] = -2; // not opened yet by the wave
-                continue;
-            }
-            if (enemySlots[i] != null) {
-                continue; // live zombie here
-            }
-            if (respawnTimers[i] == -2) {
-                // Just opened by escalation: drop one in on the next tick.
-                respawnTimers[i] = ENEMY_RESPAWN_DELAY / 2;
-            }
-            respawnTimers[i] -= (int) deltaMillis;
-            if (respawnTimers[i] <= 0) {
+        int n = enemySlots.length;
+        for (int k = 0; k < n; k++) {
+            int i = (waveSpawnCursor + k) % n;
+            if (enemySlots[i] == null) {
                 int[] s = enemySpawns[i];
                 enemySlots[i] = new Enemy(enemySheet, s[0], s[1]);
                 respawnTimers[i] = -1;
+                waveSpawnCursor = (i + 1) % n;
+                return;
             }
         }
     }
 
     /**
-     * Grows the horde over time. Once the player has cleared the opening pair
-     * ({@link #WAVE_ESCALATE_AFTER_KILLS} kills), one additional spawn point comes online
-     * every {@link #WAVE_SPAWN_INTERVAL_MS}, up to {@link #WAVE_MAX_ACTIVE} — so Wave One
-     * steadily gets more crowded without ever overwhelming the player.
+     * Wave One time-based spawn director. For the first {@link #WAVE_RUSH_AT_MS} after the
+     * player takes control it drops one zombie every {@link #WAVE_SPAWN_EVERY_MS} (5 s);
+     * after that it switches to {@link #WAVE_RUSH_SPAWN_COUNT} every
+     * {@link #WAVE_RUSH_EVERY_MS} (2 every 3 s). Never exceeds {@link #WAVE_MAX_ACTIVE}
+     * alive at once.
      */
-    private void updateWaveEscalation(long deltaMillis) {
-        if (waveSlotsActive >= waveActiveCap()) {
-            return; // already at this wave's ceiling
+    private void updateWaveSpawns(long deltaMillis) {
+        if (enemySheet == null) {
+            return;
         }
-        if (waveKills < WAVE_ESCALATE_AFTER_KILLS) {
-            return; // the scripted opening pair isn't cleared yet
-        }
-        waveEscalateTimer += (int) deltaMillis;
-        if (waveEscalateTimer >= WAVE_SPAWN_INTERVAL_MS) {
-            waveEscalateTimer = 0;
-            waveSlotsActive++;
+        waveElapsedMillis += (int) deltaMillis;
+        waveSpawnTimerMillis += (int) deltaMillis;
+
+        int interval = (waveElapsedMillis < WAVE_RUSH_AT_MS)
+                ? WAVE_SPAWN_EVERY_MS
+                : WAVE_RUSH_EVERY_MS;
+        int batch = (waveElapsedMillis < WAVE_RUSH_AT_MS) ? 1 : WAVE_RUSH_SPAWN_COUNT;
+
+        while (waveSpawnTimerMillis >= interval) {
+            waveSpawnTimerMillis -= interval;
+            for (int c = 0; c < batch; c++) {
+                spawnZombie();
+            }
         }
     }
 
@@ -3418,20 +3500,25 @@ class GamePanel extends JPanel implements Runnable {
     }
 
     /**
-     * Opens the wave once play begins: fills the still-empty slots of the current active
-     * band (the scripted opening pair) so a zombie is immediately present at each. Further
-     * spawn points are turned on later by {@link #updateWaveEscalation}.
+     * Opens the wave once play begins: fills the scripted opening pair (the first two spawn
+     * points) so a zombie is immediately present at each, then arms the time-based director
+     * ({@link #updateWaveSpawns}) from this moment to pace all further spawns.
      */
     private void releaseEnemyWave() {
         if (enemySheet == null || waveReleased) {
             return;
         }
-        for (int i = 0; i < waveSlotsActive && i < enemySlots.length; i++) {
+        int opening = Math.min(2, enemySlots.length);
+        for (int i = 0; i < opening; i++) {
             if (enemySlots[i] == null) {
                 enemySlots[i] = new Enemy(enemySheet, enemySpawns[i][0], enemySpawns[i][1]);
                 respawnTimers[i] = -1;
             }
         }
+        // Director clock starts now: first spawn a full WAVE_SPAWN_EVERY_MS beat out.
+        waveElapsedMillis = 0;
+        waveSpawnTimerMillis = 0;
+        waveSpawnCursor = opening % Math.max(1, enemySlots.length);
         waveReleased = true;
     }
 
@@ -4043,7 +4130,9 @@ class GamePanel extends JPanel implements Runnable {
 
         int bx = cx - drawW / 2;
         int by = groundY - drawH;
-        int alpha = fadeAlpha(titleMillis, BUNNY_FADE_IN_MS);
+        // The narrator holds off until the Play button and the two secondary buttons
+        // beneath it have fully faded in, then it fades in slowly in its place.
+        int alpha = fadeAlpha(titleMillis - (BTN_SIDE_AT_MS + BTN_FADE_MS), BUNNY_FADE_IN_MS);
         if (alpha <= 0) {
             if (prev != null) {
                 g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
@@ -4235,13 +4324,26 @@ class GamePanel extends JPanel implements Runnable {
         }
         camZoom = 1.0;
         introFocus = 0;
-        panelUptimeMillis = DIALOGUE_TRIGGER_MS; // trigger the dialogue on the next tick
+        // Hold on the wide, map-filling view (the exact framing the slide landed on, so
+        // the hand-off is seamless) for DIALOGUE_TRIGGER_MS before the camera eases in
+        // and the dialogue begins, rather than zooming the instant the slide ends.
+        panelUptimeMillis = 0;
         transitionMillis = 0;
         state = GameState.PLAYING;
     }
 
-    /** Starts the fade-to-black handoff (loop reads TRANSITION then calls startIntroCinematic). */
+    /**
+     * Starts the title→world slide. Primes the camera wide on the whole map so the
+     * world scene that slides into view matches the resting intro framing; the loop
+     * then calls {@link #startIntroCinematic} when the slide completes to begin zooming.
+     */
     private void beginGameTransition() {
+        if (mapImage != null) {
+            camX = mapImage.getWidth() / 2.0;
+            camY = mapImage.getHeight() / 2.0;
+        }
+        camZoom = 1.0;
+        introFocus = 0;
         transitionMillis = 0;
         state = GameState.TRANSITION;
     }
