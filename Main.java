@@ -2042,6 +2042,14 @@ class GamePanel extends JPanel implements Runnable {
     private int heartHoldMillis = 0;          // loop-thread only (time meter has stayed full)
     private static final int RESUME_FREEZE_MS = 2000; // zombies frozen / flicker duration
     private static final int DEATH_LINE_HOLD_MS = 2400; // linger after a death line reveals
+    /**
+     * How long the on-death heart animation plays (with a ~1 s hold after it pops) before
+     * the narrator dialogue begins. Covers the heart-pop frames + a beat so the dialogue
+     * reads as following the breaking-heart animation.
+     */
+    private static final int DEATH_SETTLE_MS = 2200;
+    /** Blood level (0..1) that, once sustained, completes the reanimate minigame. */
+    private static final float HEART_SUCCESS_LEVEL = 0.92f;
 
     private volatile boolean dialogueTriggered = false;
     private volatile boolean dialogueActive = false;
@@ -2422,9 +2430,17 @@ class GamePanel extends JPanel implements Runnable {
                 hitFlashMillis = 0;
             }
         }
-        if (player.isDead() && player.getDeathFlickerMillis() <= 0) {
-            // Flicker window finished: begin (0 -> 1) then accumulate the overlay clock.
-            deathOverlayMillis = deathOverlayMillis == 0 ? 1 : deathOverlayMillis + (int) deltaMillis;
+        if (player.isDead() && deathPhase == DeathPhase.NONE) {
+            if (player.getDeathFlickerMillis() <= 0) {
+                // Collapse flicker finished: count a short settle, then start the
+                // narrator reanimate sequence.
+                deathOverlayMillis = deathOverlayMillis == 0 ? 1 : deathOverlayMillis + (int) deltaMillis;
+                if (deathOverlayMillis >= DEATH_SETTLE_MS) {
+                    beginDeathSequence();
+                }
+            }
+        } else if (deathPhase != DeathPhase.NONE) {
+            updateDeathSequence(deltaMillis);
         }
         updateDialogue(deltaMillis);
         updateCamera(deltaMillis);
@@ -2469,6 +2485,11 @@ class GamePanel extends JPanel implements Runnable {
      */
     private void updateWaveOverlay(long deltaMillis) {
         if (!waveOverlayActive) {
+            return;
+        }
+        // Freeze the countdown the instant the survivor dies (and throughout the
+        // death→reanimate flow); it resumes once they are back.
+        if (player != null && (player.isDead() || deathPhase != DeathPhase.NONE)) {
             return;
         }
         waveOverlayMillis += deltaMillis;
@@ -3642,7 +3663,10 @@ class GamePanel extends JPanel implements Runnable {
                 } else if (heartFill > 1f) {
                     heartFill = 1f;
                 }
-                if (heartFill >= 0.999f) {
+                // Success requires holding the meter near-full; the drain can nudge it a
+                // hair below the top between clicks, so test against a tolerance rather
+                // than exactly 1.0 (otherwise spam-clicking never registers).
+                if (heartFill >= HEART_SUCCESS_LEVEL) {
                     heartHoldMillis += (int) deltaMillis;
                 } else {
                     heartHoldMillis = 0;
@@ -4167,15 +4191,6 @@ class GamePanel extends JPanel implements Runnable {
 
         heartClickRect = new java.awt.Rectangle((int) (cx - size / 2f),
                 (int) (cy - size / 2f), hs, hs);
-
-        // Prompt under the heart.
-        String prompt = "CLICK THE HEART";
-        int cell = 3;
-        int charAdv = 6 * cell;
-        int tw = prompt.length() * charAdv - cell;
-        int py = (int) (cy + size / 2f) + 24;
-        drawPixelText(g2d, prompt, panelW / 2 - tw / 2, py, cell,
-                new java.awt.Color(255, 220, 220), 0, false, 0, 0);
     }
 
     /** Back-easing for the heart's overshoot "pop" (grows past 1 then settles). */
