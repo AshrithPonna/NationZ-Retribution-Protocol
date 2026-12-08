@@ -2090,22 +2090,25 @@ class GamePanel extends JPanel implements Runnable {
     private static final int ENEMY_RESPAWN_DELAY = 1200;
 
     /**
-     * Wave One is a TIME-BASED spawn director (not kill-gated). After the scripted intro
-     * beat, fresh zombies drop into random free spawn points on a fixed cadence: one every
-     * {@link #WAVE_SPAWN_EVERY_MS} for the first {@link #WAVE_RUSH_AT_MS} of play, then
-     * {@link #WAVE_RUSH_SPAWN_COUNT} every {@link #WAVE_RUSH_EVERY_MS} (i.e. "2 every 3
-     * seconds"). Spawning is interval-driven only: each beat fills any free spawn point,
-     * so the horde keeps building (up to one zombie per spawn point) regardless of how
-     * many are already alive, rather than waiting for kills.
+     * Wave director. The scripted opening pair (the first two zombies, dropped by
+     * {@link #releaseEnemyWave}) plays out first; the timed horde only starts once BOTH of
+     * those are killed. From then on, every {@link #WAVE_SPAWN_EVERY_MS} (4 s) a random
+     * batch of {@link #WAVE_SPAWN_MIN}..{@link #WAVE_SPAWN_MAX} (1-3) zombies drop into the
+     * two main spawn locations ({@link #WAVE_SPAWN_POINTS}), each into whichever is free.
      */
-    private static final int WAVE_SPAWN_EVERY_MS = 5000;   // phase 1: 1 zombie / 5 s
-    private static final int WAVE_RUSH_AT_MS = 30000;      // phase 2 kicks in after 30 s
-    private static final int WAVE_RUSH_EVERY_MS = 3000;    // phase 2 cadence: every 3 s
-    private static final int WAVE_RUSH_SPAWN_COUNT = 2;    // phase 2 batch: 2 zombies
+    private static final int WAVE_INTRO_PAIR_KILLS = 2;     // gate: kill the opening pair first
+    private static final int WAVE_SPAWN_EVERY_MS = 4000;    // horde cadence: every 4 s
+    private static final int WAVE_SPAWN_MIN = 1;            // random batch: at least 1
+    private static final int WAVE_SPAWN_MAX = 3;            // random batch: at most 3
+    private static final int WAVE_SPAWN_POINTS = 2;         // drops only into the 2 main points
     private int waveKills = 0;
     /** ms since the player took control, and the countdown to the next director spawn. */
     private int waveElapsedMillis = 0;
     private int waveSpawnTimerMillis = 0;
+    /** True once the opening pair is dead and the timed horde has taken over. */
+    private boolean waveDirectorArmed = false;
+    /** Picks the random batch size and the random spawn location each beat. */
+    private final java.util.Random waveRandom = new java.util.Random();
     /** Rotates which free spawn point the next zombie drops into, so they spread out. */
     private int waveSpawnCursor = 0;
 
@@ -2159,6 +2162,22 @@ class GamePanel extends JPanel implements Runnable {
     private static final int RESPAWN_ANIM_MS = 1600;
     /** Delay after the welcome-back dialogue fades before the burst starts. */
     private static final int RESPAWN_DIALOGUE_GAP_MS = 1000;
+    /**
+     * Heavenly halo ({@code HealthAsset.png} ring) that rides just above the survivor's
+     * crown. It ignites the instant the heart-reanimate minigame is completed and stays
+     * on through the revive; once control returns to the survivor it holds for
+     * {@link #HALO_LINGER_MS} more before fading out. {@code haloMillis} is the effect's
+     * own loop clock (for the ring's idle animation), {@code haloActive} gates drawing,
+     * and {@code haloLingerMillis} counts the post-control fade delay. Loop-thread only.
+     */
+    private boolean haloActive = false;
+    private int haloMillis = 0;
+    private int haloLingerMillis = 0;
+    private static final int HALO_LINGER_MS = 1000;
+    /** Halo ring size relative to the survivor's on-screen sprite (a touch smaller than the heal sparkle). */
+    private static final float HALO_COVER = 1.15f;
+    /** Gap between the ring's centre and the crown of the head, as a fraction of its height. */
+    private static final float HALO_HEAD_GAP = 0.55f;
     /** Matches Player.PARRY_DURATION: the sparkle starts after the parry star clears. */
     private static final int PARRY_FX_DURATION = 600;
     private int healthSparkleMillis = 0;
@@ -2878,8 +2897,12 @@ class GamePanel extends JPanel implements Runnable {
             return;
         }
         // Freeze the countdown the instant the survivor dies (and throughout the
-        // death→reanimate flow); it resumes once they are back.
+        // death→reanimate flow) or while a scripted cutscene plays (the witch screech,
+        // so its title card holds for the line); it resumes once those clear.
         if (player != null && (player.isDead() || deathPhase != DeathPhase.NONE)) {
+            return;
+        }
+        if (scriptedDialogue) {
             return;
         }
         waveOverlayMillis += deltaMillis;
@@ -3730,26 +3753,31 @@ class GamePanel extends JPanel implements Runnable {
     }
 
     /**
-     * Wave One time-based spawn director. For the first {@link #WAVE_RUSH_AT_MS} after the
-     * player takes control it drops one zombie every {@link #WAVE_SPAWN_EVERY_MS} (5 s);
-     * after that it switches to {@link #WAVE_RUSH_SPAWN_COUNT} every
-     * {@link #WAVE_RUSH_EVERY_MS} (2 every 3 s). Never exceeds {@link #WAVE_MAX_ACTIVE}
-     * alive at once.
+     * Wave horde director. Stands down until the scripted opening pair (the first two
+     * zombies) is dead; from that moment it drops a random batch of
+     * {@link #WAVE_SPAWN_MIN}..{@link #WAVE_SPAWN_MAX} (1-3) zombies every
+     * {@link #WAVE_SPAWN_EVERY_MS} (4 s) into the spawn locations (each fills a free
+     * point, so the two main points stay the active drops).
      */
     private void updateWaveSpawns(long deltaMillis) {
-        if (enemySheet == null) {
+        // Stand down while a scripted cutscene plays so the field stays calm for the beat.
+        if (enemySheet == null || scriptedDialogue) {
             return;
         }
-        waveElapsedMillis += (int) deltaMillis;
+        // Gate: the timed horde only begins once BOTH opening zombies are cleared.
+        if (!waveDirectorArmed) {
+            if (waveKills < WAVE_INTRO_PAIR_KILLS) {
+                return;
+            }
+            waveDirectorArmed = true;
+            waveSpawnTimerMillis = 0; // first horde beat is a full WAVE_SPAWN_EVERY_MS out
+        }
         waveSpawnTimerMillis += (int) deltaMillis;
 
-        int interval = (waveElapsedMillis < WAVE_RUSH_AT_MS)
-                ? WAVE_SPAWN_EVERY_MS
-                : WAVE_RUSH_EVERY_MS;
-        int batch = (waveElapsedMillis < WAVE_RUSH_AT_MS) ? 1 : WAVE_RUSH_SPAWN_COUNT;
-
-        while (waveSpawnTimerMillis >= interval) {
-            waveSpawnTimerMillis -= interval;
+        while (waveSpawnTimerMillis >= WAVE_SPAWN_EVERY_MS) {
+            waveSpawnTimerMillis -= WAVE_SPAWN_EVERY_MS;
+            int batch = WAVE_SPAWN_MIN
+                    + waveRandom.nextInt(WAVE_SPAWN_MAX - WAVE_SPAWN_MIN + 1);
             for (int c = 0; c < batch; c++) {
                 spawnZombie();
             }
