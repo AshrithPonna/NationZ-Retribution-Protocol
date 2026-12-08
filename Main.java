@@ -2062,10 +2062,10 @@ class GamePanel extends JPanel implements Runnable {
 
     // ---- Title pacing constants (ms) ----
     private static final int BUNNY_FADE_IN_MS = 600;   // narrator fades in
-    private static final int BUNNY_WALK_MS = 2200;     // walk from the left edge to centre
+    private static final int BUNNY_WALK_MS = 5200;     // slow, menacing walk to centre
     private static final int TITLE_REVEAL_MS = 2600;   // logo typed/wave reveal window (slow)
-    private static final int BTN_PLAY_AT_MS = 2400;    // Play fades in after the logo
-    private static final int BTN_SIDE_AT_MS = 2900;    // Update+Credits fade in after Play
+    private static final int BTN_PLAY_AT_MS = 3800;    // Play fades in as the bunny nears centre
+    private static final int BTN_SIDE_AT_MS = 4400;    // Update+Credits fade in after Play
     private static final int BTN_FADE_MS = 500;        // per-button fade duration
     private static final int BUNNY_FRAME_MS = 160;     // per-frame of the idle/walk loops
     private static final int TRANSITION_MS = 900;      // fade-to-black handoff
@@ -4025,10 +4025,10 @@ class GamePanel extends JPanel implements Runnable {
         int drawW = (int) Math.round(drawH * aspect);
         int groundY = (int) (panelH * 0.66);             // fixed feet baseline (above buttons)
 
-        // Walk from the LEFT edge of the panel to the horizontal CENTRE along a single
-        // ground line, moving right (matching the sprite's right-facing step). Constant
-        // speed (no easing) so it reads as steady walking, not a glide.
-        final int START_X = -drawW;                   // fully off the left edge
+        // Walk from a point left of centre to the horizontal CENTRE along a single ground
+        // line, moving right (matching the sprite's right-facing step). Constant speed so
+        // it reads as a steady, deliberate stomp rather than a fast glide.
+        final int START_X = (int) (panelW * 0.22);    // start closer to the centre
         final int REST_X = panelW / 2;
         float t = Math.min(1f, (float) titleMillis / BUNNY_WALK_MS);
         int cx = (int) Math.round(START_X + (REST_X - START_X) * t);
@@ -4036,12 +4036,13 @@ class GamePanel extends JPanel implements Runnable {
 
         // Pick walk frames while moving, idle frames once settled. While walking, advance
         // the frame by DISTANCE travelled (not time) so each step plants under the feet
-        // instead of the sprite sliding across the ground.
+        // instead of the sprite sliding across the ground. A long stride = slow, menacing
+        // leg cadence that matches the (also slowed) travel speed.
         java.util.List<BufferedImage> frames;
         int fi;
         if (moving && !bunnyWalkFrames.isEmpty()) {
             frames = bunnyWalkFrames;
-            int stridePx = Math.max(8, drawW / 2);       // panel px per step
+            int stridePx = drawW + drawW / 2;            // panel px per step (slow stomp)
             int travelled = Math.abs(cx - START_X);
             fi = (travelled / stridePx) % frames.size();
         } else {
