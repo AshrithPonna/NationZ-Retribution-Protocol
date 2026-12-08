@@ -1961,7 +1961,8 @@ class GamePanel extends JPanel implements Runnable {
      * portion of the screen and fade out at the end. {@code waveOverlayMillis} is
      * loop-thread only; {@code shakeX/Y} are read by paint, hence {@code volatile}.
      */
-    private static final int WAVE_BANNER_MS = 5000;     // banner hold + shake window
+    private static final int WAVE_BANNER_MS = 5000;     // banner hold
+    private static final int WAVE_SHAKE_MS = 900;       // impact-shake burst as banner hits
     private static final int WAVE_COUNTDOWN_MS = 45000; // 45 s timer after the banner
     private static final int WAVE_FADE_MS = 600;        // cross-fade / fade-out
     private static final int WAVE_BANNER_CELL = 6;      // big banner text
@@ -2225,12 +2226,15 @@ class GamePanel extends JPanel implements Runnable {
             shakeY = 0;
             return;
         }
-        if (waveOverlayMillis < WAVE_BANNER_MS) {
-            float prog = waveOverlayMillis / (float) WAVE_BANNER_MS; // 0 -> 1
-            double amp = 16.0 * (1.0 - prog);                        // decay through hold
+        // Impact shake: a hard jolt the instant the banner slams in, decaying over
+        // WAVE_SHAKE_MS so it reads as "the text hitting the screen" rather than a
+        // constant wobble for the whole hold.
+        if (waveOverlayMillis < WAVE_SHAKE_MS) {
+            float prog = waveOverlayMillis / (float) WAVE_SHAKE_MS;  // 0 -> 1
+            double amp = 26.0 * (1.0 - prog);                        // sharp decaying burst
             double t = waveOverlayMillis;
-            shakeX = (int) Math.round(Math.sin(t * 0.09) * amp + Math.sin(t * 0.037) * amp * 0.5);
-            shakeY = (int) Math.round(Math.sin(t * 0.121 + 1.3) * amp * 0.7);
+            shakeX = (int) Math.round(Math.sin(t * 0.55) * amp + Math.sin(t * 0.31) * amp * 0.5);
+            shakeY = (int) Math.round(Math.sin(t * 0.7 + 1.3) * amp * 0.7);
         } else {
             shakeX = 0;
             shakeY = 0;
@@ -2726,15 +2730,19 @@ class GamePanel extends JPanel implements Runnable {
                 int maxW = Math.min(panelW - 40, 900);
                 java.util.List<String> lines = wrapPixelText("Wave One: The Apocalypse", maxW, charAdv);
                 int lineH = 8 * cell;
-                int centerY = (int) (panelH * 0.16);
+                // Anchor the banner to map pixel (947, 81) — the top-centre of the map.
+                // offsetX/Y already include shakeX/shakeY so the banner rattles with
+                // the world during the impact burst.
+                int centerX = (int) Math.round(offsetX + 947 * scale);
+                int centerY = (int) Math.round(offsetY + 81 * scale);
                 int blockTop = centerY - (lines.size() * lineH) / 2;
                 float seconds = t / 1000f;
                 float amp = cell * 1.15f; // continuous, never settles
-                java.awt.Color col = new java.awt.Color(255, 150, 60, (int) (255 * a));
+                java.awt.Color col = new java.awt.Color(220, 40, 40, (int) (255 * a)); // red
                 for (int li = 0; li < lines.size(); li++) {
                     String seg = lines.get(li);
                     int lineW = seg.length() * charAdv - cell;
-                    int lineX = panelW / 2 - lineW / 2;
+                    int lineX = centerX - lineW / 2;
                     drawPixelTextWavy(g2d, seg, lineX, blockTop + li * lineH, cell,
                             col, seg.length(), seconds, li, amp);
                 }
@@ -2754,14 +2762,16 @@ class GamePanel extends JPanel implements Runnable {
                 int cdW = txt.length() * charAdv - cell;
                 int gap = 16;
                 int groupW = HOURGLASS_DRAW + gap + cdW;
-                int startX = panelW / 2 - groupW / 2;
-                int centerY = (int) (panelH * 0.16);
+                // Same map anchor as the banner: (947, 81), top-centre of the map.
+                int centerX = (int) Math.round(offsetX + 947 * scale);
+                int centerY = (int) Math.round(offsetY + 81 * scale);
+                int startX = centerX - groupW / 2;
 
                 // One-shot wave: full at reveal, damps to flat over WAVE_SETTLE_MS.
                 float settle = Math.min(1f, cd / (float) WAVE_SETTLE_MS);
                 float amp = cell * (1f - settle);
                 float seconds = cd / 1000f;
-                java.awt.Color col = new java.awt.Color(120, 220, 255, (int) (255 * a));
+                java.awt.Color col = new java.awt.Color(255, 255, 255, (int) (255 * a)); // white
                 int glyphH = 7 * cell;
                 int textTop = centerY - glyphH / 2;
                 drawPixelTextWavy(g2d, txt, startX + HOURGLASS_DRAW + gap, textTop, cell,
