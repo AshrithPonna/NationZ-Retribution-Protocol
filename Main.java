@@ -581,13 +581,19 @@ class Player {
         }
         updateSparks(deltaMillis);
 
-        // Drive the on-death body flicker: advance the clock and count down the
-        // ~2s window. While dead, the player takes no further input.
-        if (dead) {
+        // Drive any active body flicker (on-death collapse OR revive reanimation) so the
+        // sprite pulses for its window. Ticks independently of the dead flag so a revived
+        // (alive) player still flickers for the revive window.
+        if (flickerMillis > 0) {
             flickerClock += deltaMillis;
-            if (flickerMillis > 0) {
-                flickerMillis -= (int) deltaMillis;
+            flickerMillis -= (int) deltaMillis;
+            if (flickerMillis < 0) {
+                flickerMillis = 0;
             }
+        }
+
+        // While dead, the player takes no further input.
+        if (dead) {
             return;
         }
 
@@ -694,8 +700,8 @@ class Player {
         // On-death body flicker: pulse the sprite's alpha for a couple of seconds so
         // the corpse blinks before settling fully visible. After the window it is
         // drawn solid.
-        if (dead && flickerMillis > 0) {
-            // ~10 Hz on/off pulse while flickering.
+        if (flickerMillis > 0) {
+            // ~10 Hz on/off pulse while flickering (on death collapse or revive).
             boolean visible = (flickerClock / 100L) % 2 == 0;
             if (!visible) {
                 return;
@@ -904,6 +910,17 @@ class Player {
         return moving;
     }
 
+    /**
+     * Restores health from a successful-parry reward, clamped to {@link #MAX_HEALTH}.
+     * Called in small increments over the sparkle duration so the bar climbs smoothly.
+     */
+    public void addHeal(int amount) {
+        if (dead || amount <= 0) {
+            return;
+        }
+        health = Math.min(MAX_HEALTH, health + amount);
+    }
+
     /** Current human health (0..MAX_HEALTH), used by the HUD. */
     public int getHealth() {
         return health;
@@ -952,6 +969,23 @@ class Player {
     /** Remaining time (ms) of the on-death body flicker (>0 while the corpse blinks). */
     public int getDeathFlickerMillis() {
         return flickerMillis;
+    }
+
+    /**
+     * Reanimates a dead survivor: clears the death flag, restores the given health, and
+     * starts a body flicker of {@code flickerMs} so the sprite pulses back into view.
+     * Resets transient combat/movement state so the revived character starts clean.
+     */
+    public void revive(int newHealth, int flickerMs) {
+        dead = false;
+        health = Math.max(1, Math.min(MAX_HEALTH, newHealth));
+        attacking = false;
+        blocking = false;
+        hurting = false;
+        moving = false;
+        attackJustStarted = false;
+        flickerMillis = Math.max(0, flickerMs);
+        flickerClock = 0;
     }
 
     /** True (once) if a hit just landed this frame; consumed by the game loop. */
@@ -1807,9 +1841,62 @@ class GamePanel extends JPanel implements Runnable {
      * counts down the brief pause before the next zombie appears. Set via {@link #setRespawnEnemy}.
      */
     private SpriteSheet enemySheet;
-    /** Spawn points (map px); a zombie is kept alive at every point at once. */
-    private int[][] enemySpawns = { { 376, 702 }, { 1356, 579 } };
+    /**
+     * Spawn points (map px). The time-based Wave One director
+     * ({@link #updateWaveSpawns}) drops zombies into whichever of these are currently free,
+     * never exceeding {@link #WAVE_MAX_ACTIVE} alive at once. Point 0 is the intro zombie's
+     * spot.
+     */
+    private int[][] enemySpawns = {
+            { 376, 702 }, { 1356, 579 },
+            { 250, 250 }, { 1650, 260 },
+            { 300, 1200 }, { 1620, 1240 },
+            { 960, 180 }, { 960, 1380 }
+    };
     private static final int ENEMY_RESPAWN_DELAY = 1200;
+
+    /**
+     * Wave One is a TIME-BASED spawn director (not kill-gated). After the scripted intro
+     * beat, fresh zombies drop into random free spawn points on a fixed cadence: one every
+     * {@link #WAVE_SPAWN_EVERY_MS} for the first {@link #WAVE_RUSH_AT_MS} of play, then
+     * {@link #WAVE_RUSH_SPAWN_COUNT} every {@link #WAVE_RUSH_EVERY_MS} (i.e. "2 every 3
+     * seconds"). The horde is capped at {@link #WAVE_MAX_ACTIVE} alive at once so the first
+     * wave ramps up without ever overwhelming the player.
+     */
+    private static final int WAVE_MAX_ACTIVE = 6;
+    private static final int WAVE_SPAWN_EVERY_MS = 5000;   // phase 1: 1 zombie / 5 s
+    private static final int WAVE_RUSH_AT_MS = 30000;      // phase 2 kicks in after 30 s
+    private static final int WAVE_RUSH_EVERY_MS = 3000;    // phase 2 cadence: every 3 s
+    private static final int WAVE_RUSH_SPAWN_COUNT = 2;    // phase 2 batch: 2 zombies
+    private int waveKills = 0;
+    /** ms since the player took control, and the countdown to the next director spawn. */
+    private int waveElapsedMillis = 0;
+    private int waveSpawnTimerMillis = 0;
+    /** Rotates which free spawn point the next zombie drops into, so they spread out. */
+    private int waveSpawnCursor = 0;
+
+    /** Hard ceiling on live slots, never more than the number of spawn points available. */
+    private int waveActiveCap() {
+        return Math.min(WAVE_MAX_ACTIVE, enemySpawns.length);
+    }
+
+    /**
+     * Parry health reward: after a successful parry finishes, a looping sparkle sprite
+     * ({@code HealthAsset.png}, 288x32 = 9 tiles of 32x32) rides the survivor while their
+     * health climbs a small amount, animated up over {@link #HEALTH_SPARKLE_MS} so the bar
+     * visibly fills for the duration of the effect. {@code healthSparkleMillis} counts the
+     * remaining effect time (single-writer on the loop thread).
+     */
+    private final java.util.List<BufferedImage> healthSparkleFrames = new java.util.ArrayList<>();
+    private static final int HEALTH_SPARKLE_MS = 1600;
+    private static final int HEALTH_SPARKLE_FRAME_MS = 80;
+    private static final int HEALTH_SPARKLE_HEAL = 10;
+    private static final int HEALTH_SPARKLE_DRAW = 64; // map-px draw size of the sparkle
+    /** Matches Player.PARRY_DURATION: the sparkle starts after the parry star clears. */
+    private static final int PARRY_FX_DURATION = 360;
+    private int healthSparkleMillis = 0;
+    private int healthSparklePendingMillis = 0; // wait for the parry star to finish first
+    private int healthSparkleHealed = 0;        // HP already paid out this sparkle
 
     /** Total coins collected, shown by the HUD coin counter. */
     private int coinsCollected = 0;
@@ -1879,10 +1966,11 @@ class GamePanel extends JPanel implements Runnable {
     /** Speed the spin animation advances at (ms per frame). */
     private static final int COIN_SPIN_MS = 90;
 
-    /** On-screen (px) size of the HUD health/coin icons and the pixel digit cell. */
-    private static final int HUD_ICON_SIZE = 26;
+    /** On-screen (px) size of the HUD heart/coin icons (enlarged so the heart matches
+     *  the coin) and the pixel digit cell. */
+    private static final int HUD_ICON_SIZE = 40;
     private static final int HUD_ICON_GAP = 10;
-    private static final int HUD_DIGIT_CELL = 4; // screen px per pixel-font "pixel"
+    private static final int HUD_DIGIT_CELL = 6; // screen px per pixel-font "pixel"
 
     /**
      * Dialogue/chat box: appears {@link #DIALOGUE_TRIGGER_MS} after the panel loads. The
@@ -1904,6 +1992,70 @@ class GamePanel extends JPanel implements Runnable {
             {"???", "Your downfall, now the game begins..."},
             {"???", "You'll figure it out."},
     };
+
+    /**
+     * Death→reanimate dialogue, spoken by the {@code ???} narrator. The exact wording is
+     * required by design; the heart minigame begins right after the last line.
+     */
+    private static final String[][] DEATH_LINES = {
+            {"???", "Oh, no, no, no, your journey isn't over yet."},
+            {"???", "This is just the beginning, my friend!"},
+            {"???", "Click the heart to reanimate."},
+    };
+    /** Spoken once the heart minigame succeeds, just before the survivor flickers back. */
+    private static final String[][] RETURN_LINES = {
+            {"???", "Welcome back, we missed you."},
+    };
+
+    /**
+     * The dialogue currently being painted/advanced. Defaults to the intro {@link
+     * #DIALOGUE_LINES}; the death sequence swaps in {@link #DEATH_LINES}/{@link
+     * #RETURN_LINES} so both flows reuse the same typewriter renderer.
+     */
+    private volatile String[][] dialogueScript = DIALOGUE_LINES;
+
+    // ---- Death → reanimate state machine ----
+    /**
+     * Where the player is in the death→reanimate flow. {@code NONE} = normal play. On
+     * death the red wash + narrator dialogue plays (DIALOGUE), then the heart minigame
+     * (MINIGAME), then a short "welcome back" beat (RETURN), then a 2s window where the
+     * survivor flickers and the zombies are frozen (RESUME) before control returns.
+     */
+    private enum DeathPhase { NONE, DIALOGUE, MINIGAME, RETURN, RESUME }
+    private volatile DeathPhase deathPhase = DeathPhase.NONE;
+    private int deathPhaseMillis = 0;         // loop-thread only (current phase clock)
+    private int deathWashMillis = 0;          // loop-thread only (red wash fade-in)
+    private volatile float heartFill = 0f;    // EDT click writes, loop drains (0..1 meter)
+    private float deathLineElapsed = 0f;      // loop-thread only (auto-advance clock)
+    /** Heart click-target, recomputed each paint so the loop-thread click can hit-test it. */
+    private volatile java.awt.Rectangle heartClickRect = new java.awt.Rectangle();
+    /** SKIP button shown during the intro dialogue cinematic; EDT-paint writes, click reads. */
+    private volatile java.awt.Rectangle skipButtonRect = new java.awt.Rectangle();
+    /** Health restored to the survivor when they reanimate. */
+    private static final int REVIVE_HEALTH = 60;
+    /** Per-frame drain (fraction/sec) of the heart blood meter while the player idles. */
+    private static final float HEART_DRAIN_PER_SEC = 0.22f;
+    /** Blood added per heart click (fraction). */
+    private static final float HEART_CLICK_GAIN = 0.09f;
+    /** How long the reanimation hold must be sustained before success (ms). */
+    private static final int HEART_SUCCESS_HOLD_MS = 450;
+    private int heartHoldMillis = 0;          // loop-thread only (time meter has stayed full)
+    private static final int RESUME_FREEZE_MS = 2000; // zombies frozen / flicker duration
+    private static final int DEATH_LINE_HOLD_MS = 2400; // linger after a death line reveals
+    /**
+     * How long the on-death heart animation plays (with a ~1 s hold after it pops) before
+     * the narrator dialogue begins. Covers the heart-pop frames + a beat so the dialogue
+     * reads as following the breaking-heart animation.
+     */
+    private static final int DEATH_SETTLE_MS = 2200;
+    /** Blood level (0..1) that, once reached, instantly completes the reanimate minigame. */
+    private static final float HEART_SUCCESS_LEVEL = 0.92f;
+    /**
+     * How long the screen stays clear (red wash removed) after the heart is filled, before
+     * the survivor flickers back and the narrator's "welcome back" line plays together.
+     */
+    private static final int RETURN_GAP_MS = 1000;
+
     private volatile boolean dialogueTriggered = false;
     private volatile boolean dialogueActive = false;
     private volatile int dialogueIndex = 0;
@@ -1932,6 +2084,7 @@ class GamePanel extends JPanel implements Runnable {
     private static final int INTRO_ZOMBIE_DELAY_MS = 2000; // after first prompt
     private static final int INTRO_GRACE_MS = 0;           // game starts right after the last line
     private static final int DIALOGUE_HOLD_MS = 2400;      // linger after a line is revealed
+    private static final int DIALOGUE_FADE_OUT_MS = 700;   // last-line fade-out tail
 
     /**
      * Cinematic camera. The world transform is the fit-to-panel scale multiplied by
@@ -1976,6 +2129,47 @@ class GamePanel extends JPanel implements Runnable {
     private volatile int shakeY = 0;
     private final java.util.List<BufferedImage> hourglassFrames = new java.util.ArrayList<>();
 
+    /**
+     * Title-screen state machine. The game boots into {@link GameState#TITLE}: an 8-bit
+     * wavy "NationZ: Retribution Protocol" logo with blood drips, a fog-shrouded Narrator
+     * bunny that walks in from the left and idles near centre, and a Play button (with
+     * Update Log + Credits side-by-side beneath it) that fade in after the logo reveals.
+     * {@link GameState#TRANSITION} black-fades out of the title and hands off to the
+     * in-game intro cinematic (camera zoom + auto dialogue). UPDATE_LOG / CREDITS are
+     * simple sub-views reached from the title. All title clocks are single-writer on the
+     * loop thread; the button rects are derived from the panel size on the EDT so paint
+     * and click handling agree.
+     */
+    enum GameState { TITLE, UPDATE_LOG, CREDITS, TRANSITION, PLAYING }
+    private volatile GameState state = GameState.TITLE;
+
+    /** Narrator bunny sprite frames: row 2 of the sheet = idle loop, row 3 = walk loop. */
+    private final java.util.List<BufferedImage> bunnyIdleFrames = new java.util.ArrayList<>();
+    private final java.util.List<BufferedImage> bunnyWalkFrames = new java.util.ArrayList<>();
+
+    /** Clock for the whole title screen; advances every frame in TITLE. Written on the
+     *  loop thread, read by paint + the click handler on the EDT, hence volatile. */
+    private volatile long titleMillis = 0;
+    /** Clock for the fade-to-black transition into gameplay (loop-writes, paint-reads). */
+    private volatile long transitionMillis = 0;
+
+    // ---- Title pacing constants (ms) ----
+    private static final int BUNNY_FADE_IN_MS = 2200;  // narrator fades in (slow)
+    private static final int BUNNY_WALK_MS = 5200;     // slow, menacing walk to centre
+    private static final int TITLE_REVEAL_MS = 2600;   // logo typed/wave reveal window (slow)
+    private static final int BTN_PLAY_AT_MS = 3800;    // Play fades in as the bunny nears centre
+    private static final int BTN_SIDE_AT_MS = 4400;    // Update+Credits fade in after Play
+    private static final int BTN_FADE_MS = 500;        // per-button fade duration
+    /**
+     * A title clock value far enough past every fade-in step (logo, bunny, and all three
+     * buttons) that the title paints fully settled. Used when returning from Credits /
+     * Update Log so the intro animation is not replayed.
+     */
+    private static final long TITLE_SETTLED_MS = 8000L;
+    private static final int BUNNY_FRAME_MS = 160;     // per-frame of the idle loop
+    private static final int WALK_FRAME_MS = 80;       // per-frame of the walk loop (fast legs)
+    private static final int TRANSITION_MS = 1400;     // title→world vertical slide
+
     public GamePanel(String mapPath, Player player) {
         this(mapPath, new Dimension(1100, 850), player, null);
     }
@@ -2016,7 +2210,13 @@ class GamePanel extends JPanel implements Runnable {
             @Override
             public void mousePressed(MouseEvent e) {
                 requestFocusInWindow();
-                // Dialogue now auto-advances on a timer, so clicking only grabs focus.
+                // On the title screen (and its sub-views) clicks drive the menu; in-game
+                // clicks drive the SKIP control and the heart-reanimate minigame.
+                if (state != GameState.PLAYING && state != GameState.TRANSITION) {
+                    handleTitleClick(e.getX(), e.getY());
+                } else if (state == GameState.PLAYING) {
+                    handlePlayingClick(e.getX(), e.getY());
+                }
             }
         });
 
@@ -2056,6 +2256,73 @@ class GamePanel extends JPanel implements Runnable {
         loadCoinFrames();
         loadDialoguePortrait();
         loadHourglassFrames();
+        loadHealthSparkleFrames();
+        loadBunnyFrames();
+    }
+
+    /**
+     * Loads the Narrator bunny from NarratorAsset.png. The sheet is 180x256 laid out as a
+     * 4x4 grid of 45x64 cells (the rabbit art is ~38x57 inside each cell, sitting on the
+     * transparent gutter). Row 0 is the 4-frame idle loop (the bunny bobs in place); row 2
+     * is the 4-frame walk loop (it leans/steps to the right). Each cell is cropped WHOLE
+     * (full 45x64) so nothing of the rabbit is ever cut off. Best-effort: if the file is
+     * missing the title still shows, just without the bunny.
+     */
+    private void loadBunnyFrames() {
+        try {
+            BufferedImage sheet = ImageIO.read(new File(Main.SPRITE_DIR + "/NarratorAsset.png"));
+            if (sheet == null) {
+                return;
+            }
+            int tileW = 45;
+            int tileH = 64;
+            int cols = Math.min(4, sheet.getWidth() / tileW);
+            // Four animations down the sheet; row 2 is the idle loop and row 3 is the walk
+            // cycle. Each row's 4 columns are the 4 frames of that animation.
+            for (int c = 0; c < cols; c++) {
+                bunnyIdleFrames.add(cropTile(sheet, c, 2, tileW, tileH));
+                bunnyWalkFrames.add(cropTile(sheet, c, 3, tileW, tileH));
+            }
+        } catch (IOException e) {
+            System.err.println("Narrator bunny sheet not loaded: " + e.getMessage());
+        }
+    }
+
+    /** Copies one tileWidth x tileHeight tile at (col,row) into a fresh ARGB image. */
+    private static BufferedImage cropTile(BufferedImage sheet, int col, int row,
+                                          int tileW, int tileH) {
+        BufferedImage tile = new BufferedImage(tileW, tileH, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = tile.createGraphics();
+        g.drawImage(sheet, 0, 0, tileW, tileH,
+                col * tileW, row * tileH, col * tileW + tileW, row * tileH + tileH, null);
+        g.dispose();
+        return tile;
+    }
+
+    /**
+     * Loads the parry health-reward sparkle strip (assets/sprites/HealthAsset.png,
+     * 288x32 = 9 tiles of 32x32) that rides the survivor after a successful parry.
+     * Best-effort: if the file is missing the heal still applies, just without the sprite.
+     */
+    private void loadHealthSparkleFrames() {
+        try {
+            BufferedImage strip = ImageIO.read(new File(Main.SPRITE_DIR + "/HealthAsset.png"));
+            if (strip == null) {
+                return;
+            }
+            int tile = strip.getHeight(); // square tiles, height = width (32)
+            int count = strip.getWidth() / tile;
+            for (int i = 0; i < count; i++) {
+                BufferedImage frame = new BufferedImage(tile, tile, BufferedImage.TYPE_INT_ARGB);
+                Graphics2D g = frame.createGraphics();
+                g.drawImage(strip, 0, 0, tile, tile,
+                        i * tile, 0, (i + 1) * tile, tile, null);
+                g.dispose();
+                healthSparkleFrames.add(frame);
+            }
+        } catch (IOException e) {
+            System.err.println("Health sparkle strip not loaded: " + e.getMessage());
+        }
     }
 
     /**
@@ -2169,9 +2436,17 @@ class GamePanel extends JPanel implements Runnable {
                 hitFlashMillis = 0;
             }
         }
-        if (player.isDead() && player.getDeathFlickerMillis() <= 0) {
-            // Flicker window finished: begin (0 -> 1) then accumulate the overlay clock.
-            deathOverlayMillis = deathOverlayMillis == 0 ? 1 : deathOverlayMillis + (int) deltaMillis;
+        if (player.isDead() && deathPhase == DeathPhase.NONE) {
+            if (player.getDeathFlickerMillis() <= 0) {
+                // Collapse flicker finished: count a short settle, then start the
+                // narrator reanimate sequence.
+                deathOverlayMillis = deathOverlayMillis == 0 ? 1 : deathOverlayMillis + (int) deltaMillis;
+                if (deathOverlayMillis >= DEATH_SETTLE_MS) {
+                    beginDeathSequence();
+                }
+            }
+        } else if (deathPhase != DeathPhase.NONE) {
+            updateDeathSequence(deltaMillis);
         }
         updateDialogue(deltaMillis);
         updateCamera(deltaMillis);
@@ -2216,6 +2491,11 @@ class GamePanel extends JPanel implements Runnable {
      */
     private void updateWaveOverlay(long deltaMillis) {
         if (!waveOverlayActive) {
+            return;
+        }
+        // Freeze the countdown the instant the survivor dies (and throughout the
+        // death→reanimate flow); it resumes once they are back.
+        if (player != null && (player.isDead() || deathPhase != DeathPhase.NONE)) {
             return;
         }
         waveOverlayMillis += deltaMillis;
@@ -2337,14 +2617,29 @@ class GamePanel extends JPanel implements Runnable {
             lastTime = now;
             long deltaMillis = deltaNanos / 1_000_000L;
 
-            if (mapImage != null && player != null) {
+            // Title screen and its sub-views run their own clock; the world stays
+            // frozen until the fade-to-black handoff finishes and state becomes PLAYING.
+            if (state == GameState.TITLE || state == GameState.UPDATE_LOG
+                    || state == GameState.CREDITS) {
+                titleMillis += deltaMillis;
+            } else if (state == GameState.TRANSITION) {
+                transitionMillis += deltaMillis;
+                if (transitionMillis >= TRANSITION_MS) {
+                    startIntroCinematic();
+                }
+            }
+
+            if (state == GameState.PLAYING && mapImage != null && player != null) {
                 // The player always ticks (so the idle animation breathes); control is
                 // gated inside KeyInput, which reports neutral while the intro locks it.
                 player.update(deltaMillis, input, mapImage.getWidth(), mapImage.getHeight());
-                // Zombies, coins and combat only run once the player has taken control.
-                if (controlsEnabled) {
+                // Zombies, coins and combat only run once the player has taken control,
+                // and stay frozen for the whole death→reanimate sequence (including the
+                // 2s resume window where the survivor flickers but the world is paused).
+                if (controlsEnabled && deathPhase == DeathPhase.NONE) {
                     // Update every live zombie. A zombie that has fully vanished drops its
-                    // coin, frees its slot, and starts that slot's independent respawn timer.
+                    // coin, frees its slot, and re-arms that slot's respawn timer. Each clear
+                    // counts toward Wave One escalation (more simultaneous zombies over time).
                     for (int i = 0; i < enemySlots.length; i++) {
                         Enemy e = enemySlots[i];
                         if (e == null) {
@@ -2354,13 +2649,15 @@ class GamePanel extends JPanel implements Runnable {
                         if (e.isGone()) {
                             coins.add(new CoinPickup(e.getX(), e.getY()));
                             enemySlots[i] = null;
-                            respawnTimers[i] = ENEMY_RESPAWN_DELAY;
+                            respawnTimers[i] = -2; // slot is free; the director may refill it
+                            waveKills++;
                         }
                     }
                     resolveMelee();
                     resolveBlock();
                     updateCoins(deltaMillis);
-                    updateEnemyRespawn(deltaMillis);
+                    updateWaveSpawns(deltaMillis);
+                    updateHealthSparkle(deltaMillis);
                 }
                 tickOverlays(deltaMillis);
             }
@@ -2582,9 +2879,11 @@ class GamePanel extends JPanel implements Runnable {
             float impactY = player.getY() + dy * 0.6f;
             if (player.isBlocking() && player.isInParryWindow()) {
                 // Perfectly-timed parry: flashy star + stagger the zombie (no damage),
-                // shoving it backward away from the player.
+                // shoving it backward away from the player. Once the star finishes, a
+                // health sparkle rides the survivor and heals them a small amount.
                 player.triggerParryFx(impactX, impactY);
                 enemy.parryStagger(player.getX(), player.getY());
+                healthSparklePendingMillis = PARRY_FX_DURATION;
             } else if (player.isBlocking()) {
                 // Normal block: deflect with a silver ring, push the zombie back.
                 player.triggerBlockFx(impactX, impactY);
@@ -2610,10 +2909,89 @@ class GamePanel extends JPanel implements Runnable {
     @Override
     protected void paintComponent(Graphics g) {
         super.paintComponent(g);
+        int panelW = getWidth();
+        int panelH = getHeight();
+
+        // Slide transition: the title pushes DOWN and out while the world pushes DOWN
+        // into view from above, so it reads as the camera rising up into the map. When
+        // the slide completes, the loop hands off to the intro cinematic, which zooms in.
+        if (state == GameState.TRANSITION) {
+            Graphics2D tg = (Graphics2D) g.create();
+            paintTransition(tg, panelW, panelH);
+            tg.dispose();
+            return;
+        }
+        // Title and its sub-views render full-frame instead of the world.
+        if (state != GameState.PLAYING) {
+            Graphics2D tg = (Graphics2D) g.create();
+            paintTitleScreen(tg);
+            tg.dispose();
+            return;
+        }
         if (mapImage == null) {
             return;
         }
         Graphics2D g2d = (Graphics2D) g.create();
+        paintWorldScene(g2d, panelW, panelH);
+
+        // Screen-space damage feedback: a red edge outline that flashes on each hit and a
+        // redder vignette/tone as health drops. Drawn over the scene but under the HUD.
+        if (player != null) {
+            paintDamageVignette(g2d, panelW, panelH);
+        }
+        // On-death overlays. During the reanimate flow the death sequence (heart minigame)
+        // owns the red wash; otherwise the classic heart-pop death screen shows.
+        if (player != null) {
+            if (deathPhase != DeathPhase.NONE) {
+                paintDeathSequence(g2d, panelW, panelH);
+            } else if (deathOverlayMillis > 0) {
+                paintDeathScreen(g2d, panelW, panelH);
+            }
+        }
+
+        // Health bar HUD (top-right, padded). Drawn above the red overlays so it stays
+        // legible, but the vignette still tints the scene around it.
+        if (player != null) {
+            paintHealthBar(g2d, panelW);
+            paintHudIndicators(g2d, panelW);
+        }
+
+        if (showCoords) {
+            paintCoordOverlay(g2d, panelW, panelH);
+        }
+        // Dialogue/chat box (portrait + wavy 8-bit text) on top of the HUD.
+        paintDialogueBox(g2d, panelW, panelH);
+        // SKIP control during the intro dialogue cinematic (same theme as title buttons).
+        paintSkipButton(g2d, panelW, panelH);
+        // Wave One title card + countdown (drawn above everything, centred top).
+        paintWaveOverlay(g2d, panelW, panelH);
+        g2d.dispose();
+    }
+
+    /**
+     * Draws the themed SKIP button in the bottom-right while the intro dialogue cinematic
+     * is running (not during the death flow). Clicking it jumps straight to the moment
+     * just before the screen shake ({@link #finishIntroDialogue}).
+     */
+    private void paintSkipButton(Graphics2D g2d, int panelW, int panelH) {
+        if (!(dialogueActive && dialogueTriggered && !controlsEnabled
+                && deathPhase == DeathPhase.NONE)) {
+            skipButtonRect = new java.awt.Rectangle();
+            return;
+        }
+        int w = 150;
+        int h = 44;
+        int margin = 22;
+        skipButtonRect = new java.awt.Rectangle(panelW - margin - w, panelH - margin - h, w, h);
+        paintPixelButton(g2d, skipButtonRect, "SKIP", 255, false);
+    }
+
+    /**
+     * Draws the world (map, survivor, zombies, blood, FX, coins) with the cinematic
+     * camera transform applied. Shared by the {@link GameState#PLAYING} frame and the
+     * {@link #paintTransition} slide, so the exact same scene comes into view.
+     */
+    private void paintWorldScene(Graphics2D g2d, int panelW, int panelH) {
         // While the cinematic camera is zoomed in, scale with NEAREST_NEIGHBOR so the
         // pixel-art map and sprites stay crisp and blocky instead of blurring; when at
         // (or near) the fit-to-panel view, keep smooth BILINEAR downscaling.
@@ -2624,8 +3002,6 @@ class GamePanel extends JPanel implements Runnable {
         g2d.setRenderingHint(RenderingHints.KEY_RENDERING,
                 RenderingHints.VALUE_RENDER_QUALITY);
 
-        int panelW = getWidth();
-        int panelH = getHeight();
         int imgW = mapImage.getWidth();
         int imgH = mapImage.getHeight();
 
@@ -2677,34 +3053,37 @@ class GamePanel extends JPanel implements Runnable {
         if (player != null) {
             player.drawBlockFx(g2d, scale, offsetX, offsetY);
         }
+        // Post-parry health sparkle rides the survivor (world-space, so it follows them).
+        paintHealthSparkle(g2d);
         // Coin pickups lie on the floor: drawn over the scene, under the FX/HUD.
         drawCoins(g2d);
+    }
 
-        // Screen-space damage feedback: a red edge outline that flashes on each hit and a
-        // redder vignette/tone as health drops. Drawn over the scene but under the HUD.
-        if (player != null) {
-            paintDamageVignette(g2d, panelW, panelH);
-        }
-        // On-death semi-transparent red screen with the centered heart-pop animation.
-        if (player != null && deathOverlayMillis > 0) {
-            paintDeathScreen(g2d, panelW, panelH);
-        }
+    /**
+     * Vertical push from title to world: both panels travel DOWNWARD together
+     * (title exits off the bottom, world enters from the top) so the viewport reads
+     * as moving UP into the map. The world is shown wide (camZoom == 1); the intro
+     * cinematic eases the zoom-in once {@code TRANSITION_MS} elapses.
+     */
+    private void paintTransition(Graphics2D g2d, int panelW, int panelH) {
+        g2d.setColor(new java.awt.Color(7, 8, 14));
+        g2d.fillRect(0, 0, panelW, panelH);
 
-        // Health bar HUD (top-right, padded). Drawn above the red overlays so it stays
-        // legible, but the vignette still tints the scene around it.
-        if (player != null) {
-            paintHealthBar(g2d, panelW);
-            paintHudIndicators(g2d, panelW);
-        }
+        float p = Math.min(1f, transitionMillis / (float) TRANSITION_MS);
+        float e = p * p * (3f - 2f * p);          // smoothstep: ease in and out
+        int slide = Math.round(panelH * e);
 
-        if (showCoords) {
-            paintCoordOverlay(g2d, panelW, panelH);
-        }
-        // Dialogue/chat box (portrait + wavy 8-bit text) on top of the HUD.
-        paintDialogueBox(g2d, panelW, panelH);
-        // Wave One title card + countdown (drawn above everything, centred top).
-        paintWaveOverlay(g2d, panelW, panelH);
-        g2d.dispose();
+        // World slides down into view from above.
+        Graphics2D wg = (Graphics2D) g2d.create();
+        wg.translate(0, slide - panelH);
+        paintWorldScene(wg, panelW, panelH);
+        wg.dispose();
+
+        // Title slides down and out below it (frozen: titleMillis no longer advances).
+        Graphics2D tg = (Graphics2D) g2d.create();
+        tg.translate(0, slide);
+        paintTitleMain(tg, panelW, panelH);
+        tg.dispose();
     }
 
     /**
@@ -2874,33 +3253,151 @@ class GamePanel extends JPanel implements Runnable {
         this.enemySpawns = spawns;
         this.enemySlots = new Enemy[spawns.length];
         this.respawnTimers = new int[spawns.length];
-        // Deferred by design: the intro cinematic populates these. One zombie is dropped
-        // in on the ZOMBIE line (spawnIntroZombie) and the rest of the wave releases when
-        // the player takes control (releaseEnemyWave). Slots start empty (-2 = armed, empty).
+        // Time-based director state, armed when the player takes control.
+        this.waveKills = 0;
+        this.waveElapsedMillis = 0;
+        this.waveSpawnTimerMillis = WAVE_SPAWN_EVERY_MS; // first director spawn is a full beat out
+        this.waveSpawnCursor = 0;
+        // Deferred by design: the intro cinematic drops a zombie on the ZOMBIE line and the
+        // scripted opening pair releases when the player takes control; from there the
+        // director ({@link #updateWaveSpawns}) paces new spawns. -2 marks a free slot.
         for (int i = 0; i < spawns.length; i++) {
             respawnTimers[i] = -2;
         }
     }
 
+    /** Number of zombies currently alive. */
+    private int liveEnemyCount() {
+        int n = 0;
+        for (Enemy e : enemySlots) {
+            if (e != null) {
+                n++;
+            }
+        }
+        return n;
+    }
+
     /**
-     * Advances each empty slot's independent respawn countdown. When a slot's timer
-     * elapses, a fresh zombie is dropped in at that slot's OWN spawn point, so every
-     * point re-arms on its own schedule (no shared/alternating timer).
+     * Places one zombie into the next free spawn point (round-robin from
+     * {@link #waveSpawnCursor} so they spread out), if the horde is under the live cap.
      */
-    private void updateEnemyRespawn(long deltaMillis) {
-        if (enemySheet == null) {
+    private void spawnZombie() {
+        int cap = waveActiveCap();
+        if (liveEnemyCount() >= cap) {
             return;
         }
-        for (int i = 0; i < enemySlots.length; i++) {
-            if (enemySlots[i] != null) {
-                continue; // live zombie here
-            }
-            respawnTimers[i] -= (int) deltaMillis;
-            if (respawnTimers[i] <= 0) {
+        int n = enemySlots.length;
+        for (int k = 0; k < n; k++) {
+            int i = (waveSpawnCursor + k) % n;
+            if (enemySlots[i] == null) {
                 int[] s = enemySpawns[i];
                 enemySlots[i] = new Enemy(enemySheet, s[0], s[1]);
                 respawnTimers[i] = -1;
+                waveSpawnCursor = (i + 1) % n;
+                return;
             }
+        }
+    }
+
+    /**
+     * Wave One time-based spawn director. For the first {@link #WAVE_RUSH_AT_MS} after the
+     * player takes control it drops one zombie every {@link #WAVE_SPAWN_EVERY_MS} (5 s);
+     * after that it switches to {@link #WAVE_RUSH_SPAWN_COUNT} every
+     * {@link #WAVE_RUSH_EVERY_MS} (2 every 3 s). Never exceeds {@link #WAVE_MAX_ACTIVE}
+     * alive at once.
+     */
+    private void updateWaveSpawns(long deltaMillis) {
+        if (enemySheet == null) {
+            return;
+        }
+        waveElapsedMillis += (int) deltaMillis;
+        waveSpawnTimerMillis += (int) deltaMillis;
+
+        int interval = (waveElapsedMillis < WAVE_RUSH_AT_MS)
+                ? WAVE_SPAWN_EVERY_MS
+                : WAVE_RUSH_EVERY_MS;
+        int batch = (waveElapsedMillis < WAVE_RUSH_AT_MS) ? 1 : WAVE_RUSH_SPAWN_COUNT;
+
+        while (waveSpawnTimerMillis >= interval) {
+            waveSpawnTimerMillis -= interval;
+            for (int c = 0; c < batch; c++) {
+                spawnZombie();
+            }
+        }
+    }
+
+    /**
+     * Drives the post-parry health reward. After {@link #PARRY_FX_DURATION} ms (so the
+     * star burst clears first) a {@link #HEALTH_SPARKLE_MS} sparkle begins riding the
+     * survivor; health is added in proportion to the elapsed sparkle time so the bar
+     * visibly climbs for the whole duration of the effect. All state is single-writer on
+     * the loop thread; the draw happens in {@link #paintHealthSparkle}.
+     */
+    private void updateHealthSparkle(long deltaMillis) {
+        if (player == null || player.isDead()) {
+            healthSparkleMillis = 0;
+            healthSparklePendingMillis = 0;
+            return;
+        }
+        if (healthSparkleMillis <= 0) {
+            if (healthSparklePendingMillis > 0) {
+                healthSparklePendingMillis -= (int) deltaMillis;
+                if (healthSparklePendingMillis <= 0) {
+                    healthSparklePendingMillis = 0;
+                    healthSparkleMillis = HEALTH_SPARKLE_MS;
+                    healthSparkleHealed = 0;
+                }
+            }
+            return;
+        }
+        healthSparkleMillis -= (int) deltaMillis;
+        int elapsed = HEALTH_SPARKLE_MS - Math.max(0, healthSparkleMillis);
+        int target = (int) Math.round(HEALTH_SPARKLE_HEAL * (elapsed / (float) HEALTH_SPARKLE_MS));
+        int toAdd = target - healthSparkleHealed;
+        if (toAdd > 0) {
+            player.addHeal(toAdd);
+            healthSparkleHealed = target;
+        }
+        if (healthSparkleMillis <= 0) {
+            healthSparkleMillis = 0;
+            // Ensure the full reward lands even if rounding left a point or two out.
+            int remainder = HEALTH_SPARKLE_HEAL - healthSparkleHealed;
+            if (remainder > 0) {
+                player.addHeal(remainder);
+                healthSparkleHealed = HEALTH_SPARKLE_HEAL;
+            }
+        }
+    }
+
+    /**
+     * Draws the looping HealthAsset sparkle centred on the survivor (world-space, so it
+     * moves with them) while the parry heal is in progress. Fades out over the last
+     * quarter of the effect.
+     */
+    private void paintHealthSparkle(Graphics2D g2d) {
+        if (healthSparkleMillis <= 0 || player == null || healthSparkleFrames.isEmpty()) {
+            return;
+        }
+        int elapsed = HEALTH_SPARKLE_MS - healthSparkleMillis;
+        int frame = (int) ((elapsed / HEALTH_SPARKLE_FRAME_MS) % healthSparkleFrames.size());
+        int size = Math.max(1, (int) Math.round(HEALTH_SPARKLE_DRAW * scale));
+        int px = offsetX + (int) Math.round(player.getX() * scale) - size / 2;
+        int py = offsetY + (int) Math.round(player.getY() * scale) - size;
+        Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        // Fade out over the final 25% of the sparkle.
+        float fade = Math.min(1f, healthSparkleMillis / (HEALTH_SPARKLE_MS * 0.25f));
+        BufferedImage img = healthSparkleFrames.get(frame);
+        if (fade >= 0.999f) {
+            g2d.drawImage(img, px, py, size, size, null);
+        } else {
+            java.awt.image.RescaleOp op = new java.awt.image.RescaleOp(
+                    new float[] { 1f, 1f, 1f, fade }, new float[] { 0f, 0f, 0f, 0f }, null);
+            g2d.drawImage(op.filter(img, null), px, py, size, size, null);
+        }
+        if (prev != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
         }
     }
 
@@ -2913,41 +3410,50 @@ class GamePanel extends JPanel implements Runnable {
     private void paintHudIndicators(Graphics2D g2d, int panelW) {
         final int barY = HEALTH_BAR_PAD;
         int barLeftX;
+        int barRightX = panelW - HEALTH_BAR_PAD;
+        int barBottomY;
         int barCenterY;
         if (barUnder != null) {
             int trackW = Math.round(barUnder.getWidth() * HEALTH_BAR_SCALE);
             int trackH = Math.round(barUnder.getHeight() * HEALTH_BAR_SCALE);
             barLeftX = panelW - HEALTH_BAR_PAD - trackW;
             barCenterY = barY + trackH / 2;
+            barBottomY = barY + trackH;
         } else {
             barLeftX = panelW - HEALTH_BAR_PAD;
             barCenterY = barY + HUD_ICON_SIZE / 2;
+            barBottomY = barY + HUD_ICON_SIZE;
         }
-        int iconY = barCenterY - HUD_ICON_SIZE / 2;
 
         final String count = Integer.toString(coinsCollected);
         final int digitW = 3 * HUD_DIGIT_CELL;
         final int digitGap = HUD_DIGIT_CELL;
         final int numberW = count.length() * digitW + Math.max(0, count.length() - 1) * digitGap;
 
-        // Right-to-left: heart (nearest the bar), then the coin number, then the coin icon.
-        int heartX = barLeftX - HUD_ICON_GAP - HUD_ICON_SIZE;
-        int numX = heartX - HUD_ICON_GAP - numberW;
-        int coinX = numX - HUD_ICON_GAP - HUD_ICON_SIZE;
-
         Object prevInterp = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
         g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
                 RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
 
+        // Heart sits to the LEFT of the bar, vertically centred on it, enlarged to the
+        // same size as the coin icon.
+        int heartX = barLeftX - HUD_ICON_GAP - HUD_ICON_SIZE;
+        int heartY = barCenterY - HUD_ICON_SIZE / 2;
         if (!heartFrames.isEmpty()) {
-            g2d.drawImage(heartFrames.get(0), heartX, iconY,
+            g2d.drawImage(heartFrames.get(0), heartX, heartY,
                     HUD_ICON_SIZE, HUD_ICON_SIZE, null);
         }
+
+        // Coin UI now lives UNDER the bar, right-aligned (shifted to the right edge).
+        int coinRowTop = barBottomY + HUD_ICON_GAP;
+        int coinCenterY = coinRowTop + HUD_ICON_SIZE / 2;
+        // Right-to-left within the row: coin count (nearest the right edge), then icon.
+        int numX = barRightX - numberW;
+        int coinX = numX - HUD_ICON_GAP - HUD_ICON_SIZE;
         if (!coinSpin.isEmpty()) {
-            g2d.drawImage(coinSpin.get(0), coinX, iconY,
+            g2d.drawImage(coinSpin.get(0), coinX, coinRowTop,
                     HUD_ICON_SIZE, HUD_ICON_SIZE, null);
         }
-        drawPixelDigits(g2d, count, numX, barCenterY - (5 * HUD_DIGIT_CELL) / 2,
+        drawPixelDigits(g2d, count, numX, coinCenterY - (5 * HUD_DIGIT_CELL) / 2,
                 new java.awt.Color(255, 226, 120)); // gold, matches the coin
 
         if (prevInterp != null) {
@@ -3030,7 +3536,7 @@ class GamePanel extends JPanel implements Runnable {
         } else if (dialogueActive) {
             dialogueIndex++;
             dialogueLineMillis = 0;
-            if (dialogueIndex >= DIALOGUE_LINES.length) {
+            if (dialogueIndex >= dialogueScript.length) {
                 dialogueActive = false;
             }
         }
@@ -3043,21 +3549,27 @@ class GamePanel extends JPanel implements Runnable {
      * releases the full respawn wave) the moment the last line finishes, so the game
      * begins immediately after the dialogue. Also steers the cinematic camera: it holds
      * on the survivor while they (or {@code ???}) speak and slides over to the zombie
-     * once that one spawns.
+     * once that one spawns. While the death→reanimate sequence is playing, the intro
+     * dialogue is paused and {@link #updateDeathSequence} owns the shared dialogue state.
      */
     private void updateDialogue(long deltaMillis) {
-        panelUptimeMillis += deltaMillis;
         dialogueWaveMillis += deltaMillis;
+        // During the death flow the narrator dialogue is driven by updateDeathSequence.
+        if (deathPhase != DeathPhase.NONE) {
+            return;
+        }
+        panelUptimeMillis += deltaMillis;
         if (!dialogueTriggered && panelUptimeMillis >= DIALOGUE_TRIGGER_MS) {
             dialogueTriggered = true;
             dialogueActive = true;
+            dialogueScript = DIALOGUE_LINES;
             dialogueIndex = 0;
             dialogueLineMillis = 0;
         }
         if (dialogueActive) {
             dialogueLineMillis += (int) deltaMillis;
-            String speaker = DIALOGUE_LINES[dialogueIndex][0];
-            String line = DIALOGUE_LINES[dialogueIndex][1];
+            String speaker = dialogueScript[dialogueIndex][0];
+            String line = dialogueScript[dialogueIndex][1];
 
             // Release one zombie a short beat into the ZOMBIE line (needs the sheet).
             if (!introZombieSpawned && speaker.equals("ZOMBIE")
@@ -3078,7 +3590,7 @@ class GamePanel extends JPanel implements Runnable {
             if (dialogueLineMillis >= threshold) {
                 dialogueIndex++;
                 dialogueLineMillis = 0;
-                if (dialogueIndex >= DIALOGUE_LINES.length) {
+                if (dialogueIndex >= dialogueScript.length) {
                     dialogueActive = false;
                     introGraceMillis = INTRO_GRACE_MS; // 0 = start play right now
                 }
@@ -3086,13 +3598,151 @@ class GamePanel extends JPanel implements Runnable {
         } else if (!controlsEnabled && dialogueTriggered && introGraceMillis >= 0) {
             introGraceMillis -= (int) deltaMillis;
             if (introGraceMillis <= 0) {
-                controlsEnabled = true;
-                input.setLocked(false);
-                releaseEnemyWave();
-                introFocus = 0; // zoom back out to the normal wide play view
-                // Fire the "Wave One" title card + screen shake as the camera pulls out.
-                waveOverlayActive = true;
-                waveOverlayMillis = 0;
+                finishIntroDialogue();
+            }
+        }
+    }
+
+    /**
+     * Ends the intro cinematic and starts play: unlocks control, drops the opening wave,
+     * pulls the camera back to the wide view and fires the "Wave One" title card + screen
+     * shake. Shared by the natural dialogue completion and the SKIP button.
+     */
+    private void finishIntroDialogue() {
+        dialogueActive = false;
+        if (controlsEnabled) {
+            return;
+        }
+        controlsEnabled = true;
+        input.setLocked(false);
+        releaseEnemyWave();
+        introFocus = 0; // zoom back out to the normal wide play view
+        // Fire the "Wave One" title card + screen shake as the camera pulls out.
+        waveOverlayActive = true;
+        waveOverlayMillis = 0;
+    }
+
+    /**
+     * Kicks off the death→reanimate flow once the collapse flicker has settled: locks
+     * input, resets the shared dialogue to the narrator's {@link #DEATH_LINES} and enters
+     * the {@link DeathPhase#DIALOGUE} phase.
+     */
+    private void beginDeathSequence() {
+        deathPhase = DeathPhase.DIALOGUE;
+        deathPhaseMillis = 0;
+        // Seed the wash at full so the red hue carries over from the heart-pop death screen
+        // without re-fading (which would read as a screen flicker when the bunny starts).
+        deathWashMillis = DEATH_FADE_IN_MS;
+        heartFill = 0f;
+        heartHoldMillis = 0;
+        deathLineElapsed = 0f;
+        dialogueScript = DEATH_LINES;
+        dialogueIndex = 0;
+        dialogueLineMillis = 0;
+        dialogueActive = true;
+        input.setLocked(true);
+    }
+
+    /**
+     * Advances the death→reanimate state machine on the loop thread. Drives the narrator
+     * dialogue ({@link DeathPhase#DIALOGUE}/{@link DeathPhase#RETURN}), the heart-fill
+     * minigame with its drain ({@link DeathPhase#MINIGAME}), and the post-reanimate
+     * freeze/flicker window ({@link DeathPhase#RESUME}) that hands control back.
+     */
+    private void updateDeathSequence(long deltaMillis) {
+        deathPhaseMillis += (int) deltaMillis;
+        // Once the heart is filled (RETURN/RESUME) the red wash is removed immediately.
+        if (deathPhase == DeathPhase.DIALOGUE || deathPhase == DeathPhase.MINIGAME) {
+            deathWashMillis += (int) deltaMillis;
+        } else {
+            deathWashMillis = 0;
+        }
+        dialogueLineMillis += (int) deltaMillis;
+        dialogueWaveMillis += deltaMillis;
+        switch (deathPhase) {
+            case DIALOGUE:
+                // The heart is on-screen and clickable during the narrator dialogue, so the
+                // meter keeps draining (and responds to clicks) the whole time.
+                drainHeart(deltaMillis);
+                autoAdvanceDeathLine(DEATH_LINES, () -> {
+                    // Dialogue finished: hand off to the dedicated minigame phase but keep
+                    // any blood the player already pumped so clicking continues seamlessly.
+                    deathPhase = DeathPhase.MINIGAME;
+                    deathPhaseMillis = 0;
+                });
+                break;
+            case MINIGAME:
+                drainHeart(deltaMillis);
+                // Fill the meter to the success level to reanimate. We test against a
+                // tolerance (not exactly 1.0) so the between-click drain never blocks it,
+                // and succeed instantly (no sustained-hold) so the player doesn't have to
+                // keep spam-clicking once the heart looks full.
+                if (heartFill >= HEART_SUCCESS_LEVEL) {
+                    deathPhase = DeathPhase.RETURN;
+                    deathPhaseMillis = 0;
+                    dialogueActive = false;
+                }
+                break;
+            case RETURN:
+                // Red wash already cleared above. Hold the screen clear for a beat, then
+                // bring the survivor back WITH the "welcome back" line starting together.
+                if (deathPhaseMillis >= RETURN_GAP_MS) {
+                    player.revive(REVIVE_HEALTH, RESUME_FREEZE_MS);
+                    deathOverlayMillis = 0;
+                    heartFill = 0f;
+                    dialogueScript = RETURN_LINES;
+                    dialogueIndex = 0;
+                    dialogueLineMillis = 0;
+                    dialogueActive = true;
+                    deathPhase = DeathPhase.RESUME;
+                    deathPhaseMillis = 0;
+                }
+                break;
+            case RESUME:
+                // The survivor flickers while the welcome-back line types out; resume once
+                // both the dialogue and the flicker have finished.
+                if (dialogueActive) {
+                    autoAdvanceDeathLine(RETURN_LINES, null);
+                }
+                if (!dialogueActive && player.getDeathFlickerMillis() <= 0) {
+                    dialogueActive = false;
+                    deathPhase = DeathPhase.NONE;
+                    controlsEnabled = true;
+                    input.setLocked(false);
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    /** Applies one frame of heart-meter drain (and clamps to [0,1]) on the loop thread. */
+    private void drainHeart(long deltaMillis) {
+        heartFill -= HEART_DRAIN_PER_SEC * (deltaMillis / 1000f);
+        if (heartFill < 0f) {
+            heartFill = 0f;
+        } else if (heartFill > 1f) {
+            heartFill = 1f;
+        }
+    }
+
+    /**
+     * Shared typewriter + hold auto-advance for the death/reanimate narrator lines. When
+     * the current {@code script} line finishes revealing and holds, steps to the next; on
+     * the last line runs {@code onComplete}. Assumes the loop thread has already advanced
+     * {@link #dialogueLineMillis}.
+     */
+    private void autoAdvanceDeathLine(String[][] script, Runnable onComplete) {
+        String line = script[dialogueIndex][1];
+        int threshold = line.length() * DIALOGUE_CHAR_MS + DEATH_LINE_HOLD_MS;
+        if (dialogueLineMillis >= threshold) {
+            dialogueIndex++;
+            dialogueLineMillis = 0;
+            if (dialogueIndex >= script.length) {
+                dialogueActive = false;
+                if (onComplete != null) {
+                    onComplete.run();
+                }
             }
         }
     }
@@ -3106,17 +3756,26 @@ class GamePanel extends JPanel implements Runnable {
         introZombieSpawned = true;
     }
 
-    /** Fills every still-empty spawn point so the full wave is active once play begins. */
+    /**
+     * Opens the wave once play begins: fills the scripted opening pair (the first two spawn
+     * points) so a zombie is immediately present at each, then arms the time-based director
+     * ({@link #updateWaveSpawns}) from this moment to pace all further spawns.
+     */
     private void releaseEnemyWave() {
         if (enemySheet == null || waveReleased) {
             return;
         }
-        for (int i = 0; i < enemySlots.length; i++) {
+        int opening = Math.min(2, enemySlots.length);
+        for (int i = 0; i < opening; i++) {
             if (enemySlots[i] == null) {
                 enemySlots[i] = new Enemy(enemySheet, enemySpawns[i][0], enemySpawns[i][1]);
                 respawnTimers[i] = -1;
             }
         }
+        // Director clock starts now: first spawn a full WAVE_SPAWN_EVERY_MS beat out.
+        waveElapsedMillis = 0;
+        waveSpawnTimerMillis = 0;
+        waveSpawnCursor = opening % Math.max(1, enemySlots.length);
         waveReleased = true;
     }
 
@@ -3129,8 +3788,31 @@ class GamePanel extends JPanel implements Runnable {
         if (!dialogueActive) {
             return;
         }
-        String speaker = DIALOGUE_LINES[dialogueIndex][0];
-        String line = DIALOGUE_LINES[dialogueIndex][1];
+        String[][] dscript = dialogueScript;
+        if (dialogueIndex >= dscript.length) {
+            return;
+        }
+        String speaker = dscript[dialogueIndex][0];
+        String line = dscript[dialogueIndex][1];
+
+        // Last line of the active script fades out over its final beat instead of vanishing
+        // (shared by the intro and the death→reanimate dialogue, which reuse this renderer).
+        java.awt.Composite baseComposite = g2d.getComposite();
+        int hold = (deathPhase != DeathPhase.NONE) ? DEATH_LINE_HOLD_MS : DIALOGUE_HOLD_MS;
+        int totalLineMs = line.length() * DIALOGUE_CHAR_MS + hold;
+        if (dialogueIndex == dscript.length - 1 && totalLineMs > DIALOGUE_FADE_OUT_MS) {
+            int fadeStart = totalLineMs - DIALOGUE_FADE_OUT_MS;
+            if (dialogueLineMillis > fadeStart) {
+                float fa = (totalLineMs - dialogueLineMillis) / (float) DIALOGUE_FADE_OUT_MS;
+                if (fa < 0f) {
+                    fa = 0f;
+                } else if (fa > 1f) {
+                    fa = 1f;
+                }
+                g2d.setComposite(java.awt.AlphaComposite.getInstance(
+                        java.awt.AlphaComposite.SRC_OVER, fa));
+            }
+        }
 
         int cell = DIALOGUE_CELL;
         int charAdv = 6 * cell;                 // 5-wide glyph + 1 gap
@@ -3148,19 +3830,28 @@ class GamePanel extends JPanel implements Runnable {
         int centerX = panelW / 2;
         int blockTop = (panelH - boxMargin) - contentH;
 
-        // Survivor portrait, drawn in SCREEN space as the top of the dialogue block so
+        // Speaker portrait, drawn in SCREEN space as the top of the dialogue block so
         // it stays glued to the text regardless of the cinematic camera zoom/pan (the
         // earlier world-space anchor scrolled off-screen once the camera closed in on
-        // the player). Only the survivor's lines show a portrait; ??? / ZOMBIE do not.
-        if (dialoguePortrait != null && speaker.equals("SURVIVOR")) {
+        // the player). The survivor shows the scientist sprite; the ??? narrator shows
+        // the bunny. ZOMBIE lines have no portrait.
+        BufferedImage portrait = null;
+        if (speaker.equals("SURVIVOR") && dialoguePortrait != null) {
+            portrait = dialoguePortrait;
+        } else if (speaker.equals("???") && !bunnyIdleFrames.isEmpty()) {
+            // Animate the narrator's idle loop so the bunny feels alive while it talks.
+            int fi = (int) ((dialogueLineMillis / BUNNY_FRAME_MS) % bunnyIdleFrames.size());
+            portrait = bunnyIdleFrames.get(Math.min(fi, bunnyIdleFrames.size() - 1));
+        }
+        if (portrait != null) {
             Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
             g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
                     RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
-            int pw = Math.round(portraitH * (dialoguePortrait.getWidth()
-                    / (float) dialoguePortrait.getHeight()));
+            int pw = Math.round(portraitH * (portrait.getWidth()
+                    / (float) portrait.getHeight()));
             int scx = centerX;
             int scy = blockTop + portraitH / 2;
-            g2d.drawImage(dialoguePortrait, scx - pw / 2, scy - portraitH / 2, pw, portraitH, null);
+            g2d.drawImage(portrait, scx - pw / 2, scy - portraitH / 2, pw, portraitH, null);
             if (prev != null) {
                 g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
             }
@@ -3204,6 +3895,7 @@ class GamePanel extends JPanel implements Runnable {
                 break;
             }
         }
+        g2d.setComposite(baseComposite);
     }
 
     /** Wraps text into lines whose pixel width fits {@code maxWidthPx}. */
@@ -3472,6 +4164,75 @@ class GamePanel extends JPanel implements Runnable {
                 RenderingHints.VALUE_INTERPOLATION_BILINEAR);
     }
 
+    /**
+     * Renders the heart minigame overlay for the death→reanimate flow. A persistent red
+     * wash sits under everything. During {@link DeathPhase#MINIGAME} a clickable heart is
+     * drawn "filling with blood" from the bottom according to {@link #heartFill}, with a
+     * pulsing glow and a pixel-font prompt; {@link #heartClickRect} records its bounds for
+     * click hit-testing. No heart is shown during the dialogue/return/resume phases.
+     */
+    private void paintDeathSequence(Graphics2D g2d, int panelW, int panelH) {
+        if (deathPhase == DeathPhase.NONE) {
+            return;
+        }
+        // Red wash fades in over the death fade window, then holds; fades back out on resume.
+        float fade = Math.min(1f, deathWashMillis / (float) DEATH_FADE_IN_MS);
+        g2d.setColor(new java.awt.Color(120, 0, 0, (int) (150f * fade)));
+        g2d.fillRect(0, 0, panelW, panelH);
+
+        // The heart is on-screen (and clickable) during the narrator dialogue AND the
+        // minigame so it's visible the whole time the player is filling it.
+        if (deathPhase != DeathPhase.DIALOGUE && deathPhase != DeathPhase.MINIGAME) {
+            return; // return / resume: wash already cleared, survivor flickers back
+        }
+
+        if (heartFrames.isEmpty()) {
+            return;
+        }
+        BufferedImage heart = heartFrames.get(heartFrames.size() - 1);
+        float cx = panelW / 2f;
+        float cy = panelH / 2f;
+        float base = Math.min(panelW, panelH) * 0.30f;
+        // Gentle idle pulse while the player works.
+        float scale = 1f + 0.05f * (float) Math.sin(deathPhaseMillis / 240f);
+        float size = base * scale;
+        if (size < 1f) {
+            size = 1f;
+        }
+
+        // Soft glow behind the heart.
+        float glowR = size * 0.95f;
+        java.awt.Color glowClear = new java.awt.Color(255, 120, 120, 0);
+        java.awt.Color glow = new java.awt.Color(255, 90, 90, 150);
+        g2d.setPaint(new java.awt.RadialGradientPaint(cx, cy, Math.max(1f, glowR),
+                new float[] { 0f, 1f }, new java.awt.Color[] { glow, glowClear }));
+        g2d.fill(new java.awt.geom.Ellipse2D.Float(cx - glowR, cy - glowR, glowR * 2, glowR * 2));
+
+        // Heart filled with blood from the bottom up to heartFill. Render the heart into
+        // an offscreen so SRC_ATOP tints only its opaque pixels, then blit it back crisp.
+        int hs = (int) size;
+        BufferedImage canvas = new BufferedImage(hs, hs, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D cg = canvas.createGraphics();
+        cg.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        cg.drawImage(heart, 0, 0, hs, hs, null);
+        if (heartFill > 0f) {
+            cg.setComposite(java.awt.AlphaComposite.SrcAtop);
+            int fillH = Math.round(hs * heartFill);
+            cg.setColor(new java.awt.Color(200, 20, 30));
+            cg.fillRect(0, hs - fillH, hs, fillH);
+        }
+        cg.dispose();
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        g2d.drawImage(canvas, (int) (cx - size / 2f), (int) (cy - size / 2f), hs, hs, null);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+
+        heartClickRect = new java.awt.Rectangle((int) (cx - size / 2f),
+                (int) (cy - size / 2f), hs, hs);
+    }
+
     /** Back-easing for the heart's overshoot "pop" (grows past 1 then settles). */
     private static float easeOutBack(float x) {
         final float c1 = 1.70158f;
@@ -3527,6 +4288,486 @@ class GamePanel extends JPanel implements Runnable {
         g2d.fillRoundRect(bx, by, boxW, boxH, 8, 8);
         g2d.setColor(java.awt.Color.YELLOW);
         g2d.drawString(label, bx + pad, by + lfm.getAscent() + pad / 2);
+    }
+
+    // ======================================================================
+    // Title screen (8-bit wavy logo + blood, fog-shrouded Narrator bunny,
+    // fade-in Play / Update Log / Credits buttons, then a fade-to-black
+    // handoff that zooms the camera into the intro dialogue).
+    // ======================================================================
+
+    /** Title-screen button rectangles, recomputed each paint so click handling matches. */
+    private volatile java.awt.Rectangle playButtonRect = new java.awt.Rectangle();
+    private volatile java.awt.Rectangle updateButtonRect = new java.awt.Rectangle();
+    private volatile java.awt.Rectangle creditsButtonRect = new java.awt.Rectangle();
+    private volatile java.awt.Rectangle backButtonRect = new java.awt.Rectangle();
+
+    private static final int BTN_W = 260;
+    private static final int BTN_H = 62;
+    private static final int BTN_GAP = 18;
+
+    /** Draws the appropriate title-screen view based on the current state. */
+    private void paintTitleScreen(Graphics2D g2d) {
+        int panelW = getWidth();
+        int panelH = getHeight();
+        // Deep, near-black backdrop so the blood and fog read against it.
+        g2d.setColor(new java.awt.Color(7, 8, 14));
+        g2d.fillRect(0, 0, panelW, panelH);
+
+        switch (state) {
+            case UPDATE_LOG:
+                paintUpdateLog(g2d, panelW, panelH);
+                return;
+            case CREDITS:
+                paintCredits(g2d, panelW, panelH);
+                return;
+            case TITLE:
+            case TRANSITION:
+            default:
+                paintTitleMain(g2d, panelW, panelH);
+                // Fade-to-black wash on the way into gameplay.
+                if (state == GameState.TRANSITION) {
+                    float a = Math.min(1f, transitionMillis / (float) TRANSITION_MS);
+                    g2d.setColor(new java.awt.Color(0, 0, 0, (int) (a * 255)));
+                    g2d.fillRect(0, 0, panelW, panelH);
+                }
+                return;
+        }
+    }
+
+    /** The main menu: wavy bleeding logo, fogged Narrator bunny, fading buttons. */
+    private void paintTitleMain(Graphics2D g2d, int panelW, int panelH) {
+        paintTitleLogo(g2d, panelW, panelH);
+        paintNarratorBunny(g2d, panelW, panelH);
+        paintTitleButtons(g2d, panelW, panelH);
+    }
+
+    /**
+     * The 8-bit title on ONE line: "NATIONZ: RETRIBUTION PROTOCOL", sized to fit the
+     * panel width. It reveals with a quick typewriter pass and then keeps a continuous
+     * travelling wave, drawn as crisp red glyphs with a 1-cell black outline (retro, not
+     * blurred). Animated blood drips hang from the baseline of the letters.
+     */
+    private void paintTitleLogo(Graphics2D g2d, int panelW, int panelH) {
+        String s = "NATIONZ: RETRIBUTION PROTOCOL";
+        int charCount = s.length();
+        // Pick a pixel cell size so the whole line fits ~92% of the width, clamped for
+        // retro legibility (never a blurry giant, never a hairline).
+        int fitCell = (int) ((panelW * 0.92) / (6.0 * charCount));
+        int cell = Math.max(2, Math.min(fitCell, 7));
+        int charAdv = 6 * cell;
+        // Typewriter reveal.
+        int revealed = (int) Math.min(charCount,
+                (titleMillis / (float) TITLE_REVEAL_MS) * charCount);
+
+        int topY = (int) (panelH * 0.15);
+        int lineW = charCount * charAdv - cell;
+        int x = panelW / 2 - lineW / 2;
+        float seconds = titleMillis / 1000f;
+        int show = Math.max(0, Math.min(charCount, revealed));
+
+        // Blood first so it reads as flowing out from behind the letters.
+        if (state == GameState.TITLE) {
+            paintTitleBlood(g2d, s, x, topY, cell, charAdv, show);
+        }
+        // ONE clean title: a 1-cell black outline in the 4 cardinal directions then a
+        // single solid red glyph fill on top. No stacked highlight passes, so there are no
+        // overlapping ghost copies of the name.
+        java.awt.Color ink = new java.awt.Color(6, 6, 10);
+        drawPixelTextWavy(g2d, s, x + cell, topY, cell, ink, show, seconds, 0, cell * 0.6f);
+        drawPixelTextWavy(g2d, s, x - cell, topY, cell, ink, show, seconds, 0, cell * 0.6f);
+        drawPixelTextWavy(g2d, s, x, topY + cell, cell, ink, show, seconds, 0, cell * 0.6f);
+        drawPixelTextWavy(g2d, s, x, topY - cell, cell, ink, show, seconds, 0, cell * 0.6f);
+        drawPixelTextWavy(g2d, s, x, topY, cell, new java.awt.Color(220, 36, 42),
+                show, seconds, 0, cell * 0.6f);
+    }
+
+    /**
+     * Animated blood: a congealed rim of blood along the letter baseline sheds circular
+     * pixel-art droplets that fall away and reset. No vertical drip lines: every droplet
+     * is a blocky (8-bit) disc. Droplets vary size, tone, horizontal origin and fall
+     * speed so the bleed reads as chunky NES gore rather than a soft gradient.
+     */
+    private void paintTitleBlood(Graphics2D g2d, String s, int x, int top, int cell,
+                                 int charAdv, int show) {
+        java.awt.Color prev = g2d.getColor();
+        Object prevAA = g2d.getRenderingHint(RenderingHints.KEY_ANTIALIASING);
+        g2d.setRenderingHint(RenderingHints.KEY_ANTIALIASING,
+                RenderingHints.VALUE_ANTIALIAS_OFF);
+        java.awt.Color blood = new java.awt.Color(184, 16, 22);
+        java.awt.Color bloodDark = new java.awt.Color(96, 4, 8);
+        java.awt.Color bloodHi = new java.awt.Color(224, 56, 60);
+        int baseY = top + 7 * cell;                 // just under the glyphs
+        // A thin congealed rim of blood along the baseline so droplets start from a source.
+        g2d.setColor(bloodDark);
+        g2d.fillRect(x, baseY - cell, show * charAdv, cell);
+
+        // Quantise to a coarse pixel grid so the discs read as 8-bit, not vector-perfect.
+        int q = Math.max(1, cell / 2);
+        for (int i = 0; i < show; i++) {
+            if (s.charAt(i) == ' ') {
+                continue;
+            }
+            // Roughly every 2nd glyph bleeds, using a per-letter pseudo-random source col.
+            if ((i * 7 + 3) % 5 >= 3) {
+                continue;
+            }
+            int colOffset = ((i * 13) % 4) * cell;   // vary which column drips
+            int dx = x + i * charAdv + colOffset + cell / 2;
+            // Each droplet has its own cycle length + phase so they never sync up.
+            long cyc = 1500L + (i * 211L) % 1400L;
+            double phase = ((titleMillis + i * 613L) % cyc) / (double) cyc;
+            // Spawn at the rim, then free-fall with a touch of gravity (easing the drop).
+            double fall = phase * phase;             // 0..1 accelerating
+            int dropDist = (int) Math.round(fall * (14 * cell));
+            int dy = baseY + dropDist;
+            // A couple pixel sizes per droplet for a lively spray.
+            int r = cell + ((i * 3) % 3) * (cell / 2 + 1);
+            java.awt.Color tone = (i % 3 == 0) ? bloodDark : blood;
+            drawPixelDisc(g2d, (dx / q) * q, (dy / q) * q, Math.max(q, (r / q) * q),
+                    tone, q);
+            // Tiny bright specular pixel near the top-left of each disc for depth.
+            drawPixelDisc(g2d, (dx / q) * q - r / 2, (dy / q) * q - r / 2,
+                    Math.max(q, r / 3), bloodHi, q);
+        }
+        g2d.setColor(prev);
+        if (prevAA != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_ANTIALIASING, prevAA);
+        }
+    }
+
+    /**
+     * Fills a blocky, 8-bit circular disc centred at (cx, cy) with the given radius,
+     * drawn on a {@code px}-sized pixel grid (no anti-aliasing) so it reads as a chunky
+     * pixel-art droplet rather than a smooth vector circle.
+     */
+    private void drawPixelDisc(Graphics2D g2d, int cx, int cy, int radius,
+                               java.awt.Color color, int px) {
+        g2d.setColor(color);
+        for (int yy = -radius; yy <= radius; yy += px) {
+            for (int xx = -radius; xx <= radius; xx += px) {
+                if (xx * xx + yy * yy <= radius * radius) {
+                    g2d.fillRect(cx + xx, cy + yy, px, px);
+                }
+            }
+        }
+    }
+
+    /**
+     * Narrator bunny: stands at the horizontal CENTRE and idles (row 2). It simply fades
+     * in in place; a realistic soft fog rolls across the upper third so its face stays
+     * obscured. The whole 45x64 tile is drawn at a fixed size, nothing cropped.
+     */
+    private void paintNarratorBunny(Graphics2D g2d, int panelW, int panelH) {
+        if (bunnyIdleFrames.isEmpty()) {
+            return;
+        }
+        Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+
+        // Full 45x64 tile drawn at a fixed size (nothing cropped); aspect kept exact.
+        int drawH = 150;
+        double aspect = (double) 45 / 64;               // tile is 45x64
+        int drawW = (int) Math.round(drawH * aspect);
+        int groundY = (int) (panelH * 0.66);             // fixed feet baseline (above buttons)
+
+        // No walk: the bunny holds at the centre and plays its idle loop in place.
+        int cx = panelW / 2;
+        java.util.List<BufferedImage> frames = bunnyIdleFrames;
+        int fi = (int) ((titleMillis / BUNNY_FRAME_MS) % frames.size());
+        BufferedImage img = frames.get(Math.min(fi, frames.size() - 1));
+
+        int bx = cx - drawW / 2;
+        int by = groundY - drawH;
+        // The narrator holds off until the Play button and the two secondary buttons
+        // beneath it have fully faded in, then it fades in slowly in its place.
+        int alpha = fadeAlpha(titleMillis - (BTN_SIDE_AT_MS + BTN_FADE_MS), BUNNY_FADE_IN_MS);
+        if (alpha <= 0) {
+            if (prev != null) {
+                g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
+            }
+            return;
+        }
+        // Composite the bunny at its fade-in opacity via a translucent copy.
+        BufferedImage tinted = new BufferedImage(drawW, drawH, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D t2 = tinted.createGraphics();
+        t2.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        t2.setComposite(java.awt.AlphaComposite.getInstance(
+                java.awt.AlphaComposite.SRC_OVER, alpha / 255f));
+        t2.drawImage(img, 0, 0, drawW, drawH, null);
+        t2.dispose();
+        g2d.drawImage(tinted, bx, by, null);
+
+        if (prev != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
+        }
+    }
+
+    /**
+     * Play (large, on top) then Update Log + Credits side-by-side beneath it. Each fades
+     * in on its own cue: the logo reveals, then Play, then the two secondary buttons.
+     */
+    private void paintTitleButtons(Graphics2D g2d, int panelW, int panelH) {
+        int cx = panelW / 2;
+        int clusterTop = (int) (panelH * 0.74);
+        int playY = clusterTop;
+        int rowY = playY + BTN_H + BTN_GAP;
+        int halfW = (BTN_W * 2 + BTN_GAP) / 2;
+
+        playButtonRect = new java.awt.Rectangle(cx - BTN_W / 2, playY, BTN_W, BTN_H);
+        updateButtonRect = new java.awt.Rectangle(cx - halfW, rowY, BTN_W, BTN_H);
+        creditsButtonRect = new java.awt.Rectangle(cx - halfW + BTN_W + BTN_GAP, rowY, BTN_W, BTN_H);
+
+        int playAlpha = fadeAlpha(titleMillis - BTN_PLAY_AT_MS, BTN_FADE_MS);
+        int sideAlpha = fadeAlpha(titleMillis - BTN_SIDE_AT_MS, BTN_FADE_MS);
+
+        paintPixelButton(g2d, playButtonRect, "PLAY", playAlpha, true);
+        paintPixelButton(g2d, updateButtonRect, "UPDATE LOG", sideAlpha, false);
+        paintPixelButton(g2d, creditsButtonRect, "CREDITS", sideAlpha, false);
+    }
+
+    /**
+     * Draws one chunky 8-bit button at the given fade alpha (0 = invisible). The look is
+     * deliberately retro/quantised to a base pixel unit {@code U}: a solid dark outline
+     * with notched (stepped) corners, a bevelled highlight along the top/left and shadow
+     * along the bottom/right, a dithered checkerboard face, and crisp pixel-font text. No
+     * anti-aliasing or rounded corners, so it reads as hand-placed NES UI.
+     */
+    private void paintPixelButton(Graphics2D g2d, java.awt.Rectangle r, String label,
+                                  int alpha, boolean primary) {
+        if (alpha <= 0) {
+            return;
+        }
+        Object prevAA = g2d.getRenderingHint(RenderingHints.KEY_ANTIALIASING);
+        g2d.setRenderingHint(RenderingHints.KEY_ANTIALIASING,
+                RenderingHints.VALUE_ANTIALIAS_OFF);
+
+        final int U = 4; // base "pixel" of the button chrome
+        int x = r.x, y = r.y, w = (r.width / U) * U, h = (r.height / U) * U;
+
+        java.awt.Color outline = new java.awt.Color(6, 6, 10, alpha);
+        java.awt.Color hi = primary
+                ? new java.awt.Color(232, 96, 100, alpha)
+                : new java.awt.Color(150, 168, 200, alpha);
+        java.awt.Color face = primary
+                ? new java.awt.Color(120, 12, 18, alpha)
+                : new java.awt.Color(30, 36, 54, alpha);
+        java.awt.Color shadow = primary
+                ? new java.awt.Color(70, 4, 8, alpha)
+                : new java.awt.Color(14, 17, 28, alpha);
+        java.awt.Color dither = primary
+                ? new java.awt.Color(150, 24, 30, alpha)
+                : new java.awt.Color(44, 52, 74, alpha);
+        java.awt.Color text = new java.awt.Color(240, 244, 252, alpha);
+
+        // Full silhouette in the dark outline colour; the interior face is inset 1 unit so
+        // a crisp 1-unit black pixel frame remains around every edge.
+        g2d.setColor(outline);
+        g2d.fillRect(x, y, w, h);
+
+        // Interior face inset by 1 unit (the outline stays dark).
+        int ix = x + U, iy = y + U, iw = w - 2 * U, ih = h - 2 * U;
+        g2d.setColor(face);
+        g2d.fillRect(ix, iy, iw, ih);
+        // Checkerboard dither across the face (every other unit cell).
+        g2d.setColor(dither);
+        for (int cy = 0; cy < ih; cy += U) {
+            for (int cx2 = 0; cx2 < iw; cx2 += U) {
+                if ((((cy / U) + (cx2 / U)) & 1) == 0) {
+                    g2d.fillRect(ix + cx2, iy + cy, U, U);
+                }
+            }
+        }
+        // Bevel: highlight on top+left, shadow on bottom+right (1 unit each).
+        g2d.setColor(hi);
+        g2d.fillRect(ix, iy, iw, U);
+        g2d.fillRect(ix, iy, U, ih);
+        g2d.setColor(shadow);
+        g2d.fillRect(ix, iy + ih - U, iw, U);
+        g2d.fillRect(ix + iw - U, iy, U, ih);
+
+        // Pixel-font label, centred.
+        int cell = primary ? 4 : 3;
+        int charAdv = 6 * cell;
+        int tw = label.length() * charAdv - cell;
+        int tx = x + (w - tw) / 2;
+        int ty = y + (h - 7 * cell) / 2;
+        drawPixelText(g2d, label, tx, ty, cell, text, 0, false, 0, 0);
+
+        if (prevAA != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_ANTIALIASING, prevAA);
+        }
+    }
+
+    /** Update Log sub-view: a scrolling-feel change list with a Back button. */
+    private void paintUpdateLog(Graphics2D g2d, int panelW, int panelH) {
+        int cell = 4;
+        String title = "UPDATE LOG";
+        int tw = title.length() * (6 * cell) - cell;
+        drawPixelText(g2d, title, panelW / 2 - tw / 2, (int) (panelH * 0.10),
+                cell, new java.awt.Color(210, 40, 46), 0, false, 0, 0);
+
+        String[] entries = {
+            "- TITLE SCREEN WITH WAVE LOGO",
+            "- NARRATOR BUNNY FADES IN, FOGGED",
+            "- INTRO CINEMATIC + DIALOGUE",
+            "- WAVE ONE: ZOMBIE HORDE ESCALATION",
+            "- BLOCK / PARRY COUNTER SYSTEM",
+            "- COIN MAGNET PICKUPS + HP REWARD",
+        };
+        int rowCell = 3;
+        int y = (int) (panelH * 0.22);
+        for (String e : entries) {
+            drawPixelText(g2d, e, (int) (panelW * 0.12), y, rowCell,
+                    new java.awt.Color(210, 214, 226), 0, false, 0, 0);
+            y += 11 * rowCell + 10;
+        }
+        paintBackButton(g2d, panelW, panelH);
+    }
+
+    /** Credits sub-view. */
+    private void paintCredits(Graphics2D g2d, int panelW, int panelH) {
+        int cell = 5;
+        String title = "CREDITS";
+        int tw = title.length() * (6 * cell) - cell;
+        float seconds = titleMillis / 1000f;
+        drawPixelTextWavy(g2d, title, panelW / 2 - tw / 2, (int) (panelH * 0.16),
+                cell, new java.awt.Color(210, 40, 46), title.length(), seconds, 0, cell * 0.5f);
+
+        String[] lines = {
+            "NATIONZ: RETRIBUTION PROTOCOL",
+            "A PIXEL SURVIVOR HORDE GAME",
+            "CODE + DESIGN: YOU",
+            "ART: SPRITE PACKS",
+            "THANKS FOR PLAYING",
+        };
+        int rowCell = 3;
+        int y = (int) (panelH * 0.34);
+        for (String e : lines) {
+            int ew = e.length() * (6 * rowCell) - rowCell;
+            drawPixelText(g2d, e, panelW / 2 - ew / 2, y, rowCell,
+                    new java.awt.Color(210, 214, 226), 0, false, 0, 0);
+            y += 11 * rowCell + 12;
+        }
+        paintBackButton(g2d, panelW, panelH);
+    }
+
+    /** Shared Back button for the sub-views (always fully visible). */
+    private void paintBackButton(Graphics2D g2d, int panelW, int panelH) {
+        backButtonRect = new java.awt.Rectangle(panelW / 2 - BTN_W / 2,
+                (int) (panelH * 0.82), BTN_W, BTN_H);
+        paintPixelButton(g2d, backButtonRect, "BACK", 255, false);
+    }
+
+    /**
+     * Called by the loop when the Play fade-to-black completes: primes the cinematic
+     * camera wide-on-the-map and starts the intro dialogue so the very next frames ease
+     * the view in onto the survivor as the dialogue types out.
+     */
+    private void startIntroCinematic() {
+        // Frame the survivor and let the camera ease from wide to the intro close-up.
+        if (mapImage != null) {
+            camX = mapImage.getWidth() / 2.0;
+            camY = mapImage.getHeight() / 2.0;
+        }
+        camZoom = 1.0;
+        introFocus = 0;
+        // Hold on the wide, map-filling view (the exact framing the slide landed on, so
+        // the hand-off is seamless) for DIALOGUE_TRIGGER_MS before the camera eases in
+        // and the dialogue begins, rather than zooming the instant the slide ends.
+        panelUptimeMillis = 0;
+        transitionMillis = 0;
+        state = GameState.PLAYING;
+    }
+
+    /**
+     * Starts the title→world slide. Primes the camera wide on the whole map so the
+     * world scene that slides into view matches the resting intro framing; the loop
+     * then calls {@link #startIntroCinematic} when the slide completes to begin zooming.
+     */
+    private void beginGameTransition() {
+        if (mapImage != null) {
+            camX = mapImage.getWidth() / 2.0;
+            camY = mapImage.getHeight() / 2.0;
+        }
+        camZoom = 1.0;
+        introFocus = 0;
+        transitionMillis = 0;
+        state = GameState.TRANSITION;
+    }
+
+    /**
+     * Handles in-game clicks. While the death→reanimate heart minigame is active, a click
+     * on the heart adds blood to the meter. Otherwise a click on the intro SKIP button
+     * jumps straight to the moment just before the screen shake. EDT-only.
+     */
+    public void handlePlayingClick(int mx, int my) {
+        java.awt.Point p = new java.awt.Point(mx, my);
+        // The heart is on-screen and fillable during both the narrator dialogue and the
+        // minigame, so clicks count in either phase (matching what paintDeathSequence draws).
+        if (deathPhase == DeathPhase.DIALOGUE || deathPhase == DeathPhase.MINIGAME) {
+            if (heartClickRect.contains(p)) {
+                heartFill += HEART_CLICK_GAIN;
+                if (heartFill > 1f) {
+                    heartFill = 1f;
+                }
+            }
+        } else if (deathPhase == DeathPhase.NONE) {
+            if (dialogueActive && dialogueTriggered && !controlsEnabled
+                    && skipButtonRect.contains(p)) {
+                finishIntroDialogue();
+            }
+        }
+    }
+
+    /** Maps a point to a title action; returns nothing but mutates state. EDT-only. */
+    public void handleTitleClick(int mx, int my) {
+        switch (state) {
+            case TITLE:
+                if (playButtonRect.contains(mx, my)
+                        && titleMillis >= BTN_PLAY_AT_MS + BTN_FADE_MS) {
+                    beginGameTransition();
+                } else if (updateButtonRect.contains(mx, my)
+                        && titleMillis >= BTN_SIDE_AT_MS + BTN_FADE_MS) {
+                    titleMillis = 0;
+                    state = GameState.UPDATE_LOG;
+                } else if (creditsButtonRect.contains(mx, my)
+                        && titleMillis >= BTN_SIDE_AT_MS + BTN_FADE_MS) {
+                    titleMillis = 0;
+                    state = GameState.CREDITS;
+                }
+                break;
+            case UPDATE_LOG:
+            case CREDITS:
+                if (backButtonRect.contains(mx, my)) {
+                    // Jump the title clock past the full reveal so returning shows the
+                    // settled title (bunny + all buttons) without replaying the intro.
+                    titleMillis = TITLE_SETTLED_MS;
+                    state = GameState.TITLE;
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    /** Fade helper: alpha 0..255 across {@code durMs} once {@code elapsedMs} turns positive. */
+    private static int fadeAlpha(long elapsedMs, int durMs) {
+        if (elapsedMs <= 0) {
+            return 0;
+        }
+        if (elapsedMs >= durMs) {
+            return 255;
+        }
+        return (int) Math.round(255.0 * elapsedMs / durMs);
+    }
+
+    /** Ease-out cubic for the bunny walk-in (fast start, settle at the resting spot). */
+    private static float easeOut(float t) {
+        float inv = 1f - t;
+        return 1f - inv * inv * inv;
     }
 
     public BufferedImage getMapImage() {
