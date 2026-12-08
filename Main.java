@@ -2725,16 +2725,16 @@ class GamePanel extends JPanel implements Runnable {
             float a = (int) Math.min(1f, t / (float) WAVE_FADE_MS)
                     * Math.min(1f, (WAVE_BANNER_MS - t) / (float) WAVE_FADE_MS);
             if (a > 0f) {
-                int cell = WAVE_BANNER_CELL;
+                int cell = WAVE_COUNT_CELL; // same font size as the countdown timer
                 int charAdv = 6 * cell;
                 int maxW = Math.min(panelW - 40, 900);
                 java.util.List<String> lines = wrapPixelText("Wave One: The Apocalypse", maxW, charAdv);
                 int lineH = 8 * cell;
-                // Anchor the banner to map pixel (947, 81) — the top-centre of the map.
+                // Anchor the banner to map pixel (939, 233), centred on it.
                 // offsetX/Y already include shakeX/shakeY so the banner rattles with
                 // the world during the impact burst.
-                int centerX = (int) Math.round(offsetX + 947 * scale);
-                int centerY = (int) Math.round(offsetY + 81 * scale);
+                int centerX = (int) Math.round(offsetX + 939 * scale);
+                int centerY = (int) Math.round(offsetY + 233 * scale);
                 int blockTop = centerY - (lines.size() * lineH) / 2;
                 float seconds = t / 1000f;
                 float amp = cell * 1.15f; // continuous, never settles
