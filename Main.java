@@ -2146,6 +2146,12 @@ class GamePanel extends JPanel implements Runnable {
     private static final int BTN_PLAY_AT_MS = 3800;    // Play fades in as the bunny nears centre
     private static final int BTN_SIDE_AT_MS = 4400;    // Update+Credits fade in after Play
     private static final int BTN_FADE_MS = 500;        // per-button fade duration
+    /**
+     * A title clock value far enough past every fade-in step (logo, bunny, and all three
+     * buttons) that the title paints fully settled. Used when returning from Credits /
+     * Update Log so the intro animation is not replayed.
+     */
+    private static final long TITLE_SETTLED_MS = 8000L;
     private static final int BUNNY_FRAME_MS = 160;     // per-frame of the idle loop
     private static final int WALK_FRAME_MS = 80;       // per-frame of the walk loop (fast legs)
     private static final int TRANSITION_MS = 1400;     // title→world vertical slide
@@ -2600,8 +2606,10 @@ class GamePanel extends JPanel implements Runnable {
                 // The player always ticks (so the idle animation breathes); control is
                 // gated inside KeyInput, which reports neutral while the intro locks it.
                 player.update(deltaMillis, input, mapImage.getWidth(), mapImage.getHeight());
-                // Zombies, coins and combat only run once the player has taken control.
-                if (controlsEnabled) {
+                // Zombies, coins and combat only run once the player has taken control,
+                // and stay frozen for the whole death→reanimate sequence (including the
+                // 2s resume window where the survivor flickers but the world is paused).
+                if (controlsEnabled && deathPhase == DeathPhase.NONE) {
                     // Update every live zombie. A zombie that has fully vanished drops its
                     // coin, frees its slot, and re-arms that slot's respawn timer. Each clear
                     // counts toward Wave One escalation (more simultaneous zombies over time).
@@ -4677,7 +4685,9 @@ class GamePanel extends JPanel implements Runnable {
             case UPDATE_LOG:
             case CREDITS:
                 if (backButtonRect.contains(mx, my)) {
-                    titleMillis = 0;
+                    // Jump the title clock past the full reveal so returning shows the
+                    // settled title (bunny + all buttons) without replaying the intro.
+                    titleMillis = TITLE_SETTLED_MS;
                     state = GameState.TITLE;
                 }
                 break;
