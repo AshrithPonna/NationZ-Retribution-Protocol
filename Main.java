@@ -2062,10 +2062,10 @@ class GamePanel extends JPanel implements Runnable {
 
     // ---- Title pacing constants (ms) ----
     private static final int BUNNY_FADE_IN_MS = 600;   // narrator fades in
-    private static final int BUNNY_WALK_MS = 1500;     // walk from the left edge (a couple steps)
-    private static final int TITLE_REVEAL_MS = 700;    // logo typed/wave reveal window
-    private static final int BTN_PLAY_AT_MS = 1200;    // Play fades in after the logo
-    private static final int BTN_SIDE_AT_MS = 1650;    // Update+Credits fade in after Play
+    private static final int BUNNY_WALK_MS = 2200;     // walk from the left edge to centre
+    private static final int TITLE_REVEAL_MS = 2600;   // logo typed/wave reveal window (slow)
+    private static final int BTN_PLAY_AT_MS = 2400;    // Play fades in after the logo
+    private static final int BTN_SIDE_AT_MS = 2900;    // Update+Credits fade in after Play
     private static final int BTN_FADE_MS = 500;        // per-button fade duration
     private static final int BUNNY_FRAME_MS = 160;     // per-frame of the idle/walk loops
     private static final int TRANSITION_MS = 900;      // fade-to-black handoff
@@ -2159,11 +2159,12 @@ class GamePanel extends JPanel implements Runnable {
     }
 
     /**
-     * Loads the Narrator bunny from NarratorAsset.png (180x256 = a 5x8 grid of 36x32
-     * tiles). Per the sheet, row 2 (columns 0..4) is the whole idle animation and row 3
-     * (columns 0..4) is the whole walk animation; both are cached as frame lists for the
-     * title screen. Best-effort: if the file is missing the title still shows, just
-     * without the bunny.
+     * Loads the Narrator bunny from NarratorAsset.png. The sheet is 180x256 laid out as a
+     * 4x4 grid of 45x64 cells (the rabbit art is ~38x57 inside each cell, sitting on the
+     * transparent gutter). Row 0 is the 4-frame idle loop (the bunny bobs in place); row 2
+     * is the 4-frame walk loop (it leans/steps to the right). Each cell is cropped WHOLE
+     * (full 45x64) so nothing of the rabbit is ever cut off. Best-effort: if the file is
+     * missing the title still shows, just without the bunny.
      */
     private void loadBunnyFrames() {
         try {
@@ -2171,11 +2172,13 @@ class GamePanel extends JPanel implements Runnable {
             if (sheet == null) {
                 return;
             }
-            int tileW = 36;
-            int tileH = 32;
-            int cols = Math.min(5, sheet.getWidth() / tileW);
+            int tileW = 45;
+            int tileH = 64;
+            int cols = Math.min(4, sheet.getWidth() / tileW);
+            // Four animations down the sheet; row 0 is the idle bob and row 3 is the walk
+            // cycle. Each row's 4 columns are the 4 frames of that animation.
             for (int c = 0; c < cols; c++) {
-                bunnyIdleFrames.add(cropTile(sheet, c, 2, tileW, tileH));
+                bunnyIdleFrames.add(cropTile(sheet, c, 0, tileW, tileH));
                 bunnyWalkFrames.add(cropTile(sheet, c, 3, tileW, tileH));
             }
         } catch (IOException e) {
@@ -3920,48 +3923,40 @@ class GamePanel extends JPanel implements Runnable {
         if (state == GameState.TITLE) {
             paintTitleBlood(g2d, s, x, topY, cell, charAdv, show);
         }
-        // 1-cell black outline in the 4 cardinal directions, then the red glyph fill.
+        // ONE clean title: a 1-cell black outline in the 4 cardinal directions then a
+        // single solid red glyph fill on top. No stacked highlight passes, so there are no
+        // overlapping ghost copies of the name.
         java.awt.Color ink = new java.awt.Color(6, 6, 10);
-        for (int o = 1; o <= 1; o++) {
-            drawPixelTextWavy(g2d, s, x + o * cell, topY, cell, ink, show, seconds, 0, cell * 0.6f);
-            drawPixelTextWavy(g2d, s, x - o * cell, topY, cell, ink, show, seconds, 0, cell * 0.6f);
-            drawPixelTextWavy(g2d, s, x, topY + o * cell, cell, ink, show, seconds, 0, cell * 0.6f);
-            drawPixelTextWavy(g2d, s, x, topY - o * cell, cell, ink, show, seconds, 0, cell * 0.6f);
-        }
-        // Chunky NES fill: a dark-red base with a bright-red highlight offset up-left.
-        drawPixelTextWavy(g2d, s, x, topY, cell, new java.awt.Color(150, 18, 24),
+        drawPixelTextWavy(g2d, s, x + cell, topY, cell, ink, show, seconds, 0, cell * 0.6f);
+        drawPixelTextWavy(g2d, s, x - cell, topY, cell, ink, show, seconds, 0, cell * 0.6f);
+        drawPixelTextWavy(g2d, s, x, topY + cell, cell, ink, show, seconds, 0, cell * 0.6f);
+        drawPixelTextWavy(g2d, s, x, topY - cell, cell, ink, show, seconds, 0, cell * 0.6f);
+        drawPixelTextWavy(g2d, s, x, topY, cell, new java.awt.Color(220, 36, 42),
                 show, seconds, 0, cell * 0.6f);
-        drawPixelTextWavy(g2d, s, x, topY, cell - 1, new java.awt.Color(232, 54, 58),
-                show, seconds, 0, cell * 0.6f);
-
-        // Tagline fades in once the logo has settled.
-        if (titleMillis > BTN_PLAY_AT_MS) {
-            int tagCell = 3;
-            String tag = "A CS18000 PROJECT";
-            int tw = tag.length() * (6 * tagCell) - tagCell;
-            int ta = fadeAlpha(titleMillis - BTN_PLAY_AT_MS, BTN_FADE_MS);
-            drawPixelText(g2d, tag, panelW / 2 - tw / 2,
-                    topY + 11 * cell + cell, tagCell,
-                    new java.awt.Color(150, 160, 185, ta), 0, false, 0, 0);
-        }
     }
 
     /**
-     * Animated blood: dark red pools under the letter baseline with pixel drips of
-     * varying length that stretch and snap, plus detached droplets that fall away and
-     * reset. Every element is drawn as blocky {@code cell}-sized squares so it reads as
-     * NES gore, not a soft gradient.
+     * Animated blood: a congealed rim of blood along the letter baseline sheds circular
+     * pixel-art droplets that fall away and reset. No vertical drip lines: every droplet
+     * is a blocky (8-bit) disc. Droplets vary size, tone, horizontal origin and fall
+     * speed so the bleed reads as chunky NES gore rather than a soft gradient.
      */
     private void paintTitleBlood(Graphics2D g2d, String s, int x, int top, int cell,
                                  int charAdv, int show) {
         java.awt.Color prev = g2d.getColor();
-        java.awt.Color blood = new java.awt.Color(150, 8, 12);
+        Object prevAA = g2d.getRenderingHint(RenderingHints.KEY_ANTIALIASING);
+        g2d.setRenderingHint(RenderingHints.KEY_ANTIALIASING,
+                RenderingHints.VALUE_ANTIALIAS_OFF);
+        java.awt.Color blood = new java.awt.Color(184, 16, 22);
         java.awt.Color bloodDark = new java.awt.Color(96, 4, 8);
+        java.awt.Color bloodHi = new java.awt.Color(224, 56, 60);
         int baseY = top + 7 * cell;                 // just under the glyphs
-        // A thin congealed rim of blood along the baseline so drips start from a source.
+        // A thin congealed rim of blood along the baseline so droplets start from a source.
         g2d.setColor(bloodDark);
         g2d.fillRect(x, baseY - cell, show * charAdv, cell);
 
+        // Quantise to a coarse pixel grid so the discs read as 8-bit, not vector-perfect.
+        int q = Math.max(1, cell / 2);
         for (int i = 0; i < show; i++) {
             if (s.charAt(i) == ' ') {
                 continue;
@@ -3971,37 +3966,50 @@ class GamePanel extends JPanel implements Runnable {
                 continue;
             }
             int colOffset = ((i * 13) % 4) * cell;   // vary which column drips
-            int dx = x + i * charAdv + colOffset;
-            // Each drip has its own cycle length + phase so they never sync up.
-            long cyc = 1400L + (i * 211L) % 1200L;
+            int dx = x + i * charAdv + colOffset + cell / 2;
+            // Each droplet has its own cycle length + phase so they never sync up.
+            long cyc = 1500L + (i * 211L) % 1400L;
             double phase = ((titleMillis + i * 613L) % cyc) / (double) cyc;
-            int maxLen = (4 + ((i * 5) % 7)) * cell;
-            // Drip grows for the first ~70% of the cycle, then snaps back to nothing.
-            double grow = Math.min(1.0, phase / 0.7);
-            int len = (int) Math.round(grow * maxLen);
-
-            g2d.setColor(blood);
-            g2d.fillRect(dx, baseY, cell, len);
-            if (len > 0) {
-                // Bulbous droplet at the tip (1 cell wider, tapering).
-                g2d.fillRect(dx - cell / 2, baseY + len, cell + cell, cell);
-                g2d.fillRect(dx, baseY + len + cell, cell, cell / 2);
-            }
-            // Detached falling drop in the last stretch of the cycle.
-            if (phase > 0.7) {
-                int fall = (int) Math.round(((phase - 0.7) / 0.3) * (10 * cell));
-                g2d.setColor(bloodDark);
-                g2d.fillRect(dx, baseY + len + cell + fall, cell, cell);
-            }
+            // Spawn at the rim, then free-fall with a touch of gravity (easing the drop).
+            double fall = phase * phase;             // 0..1 accelerating
+            int dropDist = (int) Math.round(fall * (14 * cell));
+            int dy = baseY + dropDist;
+            // A couple pixel sizes per droplet for a lively spray.
+            int r = cell + ((i * 3) % 3) * (cell / 2 + 1);
+            java.awt.Color tone = (i % 3 == 0) ? bloodDark : blood;
+            drawPixelDisc(g2d, (dx / q) * q, (dy / q) * q, Math.max(q, (r / q) * q),
+                    tone, q);
+            // Tiny bright specular pixel near the top-left of each disc for depth.
+            drawPixelDisc(g2d, (dx / q) * q - r / 2, (dy / q) * q - r / 2,
+                    Math.max(q, r / 3), bloodHi, q);
         }
         g2d.setColor(prev);
+        if (prevAA != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_ANTIALIASING, prevAA);
+        }
     }
 
     /**
-     * Narrator bunny: same on-screen size as the in-game survivor (~212 px tall). Fades
-     * in, walks from the left edge to the horizontal CENTRE of the screen, then switches
-     * to its idle loop in place. A drifting band of dark fog covers its head so the face
-     * stays obscured.
+     * Fills a blocky, 8-bit circular disc centred at (cx, cy) with the given radius,
+     * drawn on a {@code px}-sized pixel grid (no anti-aliasing) so it reads as a chunky
+     * pixel-art droplet rather than a smooth vector circle.
+     */
+    private void drawPixelDisc(Graphics2D g2d, int cx, int cy, int radius,
+                               java.awt.Color color, int px) {
+        g2d.setColor(color);
+        for (int yy = -radius; yy <= radius; yy += px) {
+            for (int xx = -radius; xx <= radius; xx += px) {
+                if (xx * xx + yy * yy <= radius * radius) {
+                    g2d.fillRect(cx + xx, cy + yy, px, px);
+                }
+            }
+        }
+    }
+
+    /**
+     * Narrator bunny: half the survivor's on-screen size (~106 px tall) so the WHOLE
+     * sprite is visible with nothing cropped. Fades in, walks from the left edge to the
+     * horizontal CENTRE of the screen, then switches to its idle loop in place. No fog.
      */
     private void paintNarratorBunny(Graphics2D g2d, int panelW, int panelH) {
         if (bunnyIdleFrames.isEmpty() && bunnyWalkFrames.isEmpty()) {
@@ -4011,23 +4019,35 @@ class GamePanel extends JPanel implements Runnable {
         g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
                 RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
 
-        // Match the player's in-game render height (48px sprite x 4.41 scale ~= 212).
-        int drawH = 212;
-        double aspect = (double) 36 / 32;               // tile is 36x32
+        // Full 45x64 tile drawn at a fixed size (nothing cropped); aspect kept exact.
+        int drawH = 150;
+        double aspect = (double) 45 / 64;               // tile is 45x64
         int drawW = (int) Math.round(drawH * aspect);
-        int groundY = (int) (panelH * 0.66);            // feet baseline (above the buttons)
+        int groundY = (int) (panelH * 0.66);             // fixed feet baseline (above buttons)
 
-        // Walk progress: 0 at left edge -> 1 once centred.
+        // Walk from the LEFT edge of the panel to the horizontal CENTRE along a single
+        // ground line, moving right (matching the sprite's right-facing step). Constant
+        // speed (no easing) so it reads as steady walking, not a glide.
+        final int START_X = -drawW;                   // fully off the left edge
+        final int REST_X = panelW / 2;
         float t = Math.min(1f, (float) titleMillis / BUNNY_WALK_MS);
-        float start = -drawW;
-        float rest = panelW / 2f;                        // dead centre
-        int cx = (int) Math.round(start + (rest - start) * easeOut(t));
+        int cx = (int) Math.round(START_X + (REST_X - START_X) * t);
+        boolean moving = t < 1f;
 
-        // Pick walk frames while moving, idle frames once settled.
-        java.util.List<BufferedImage> frames = (t < 1f && !bunnyWalkFrames.isEmpty())
-                ? bunnyWalkFrames
-                : (bunnyIdleFrames.isEmpty() ? bunnyWalkFrames : bunnyIdleFrames);
-        int fi = (int) ((titleMillis / BUNNY_FRAME_MS) % Math.max(1, frames.size()));
+        // Pick walk frames while moving, idle frames once settled. While walking, advance
+        // the frame by DISTANCE travelled (not time) so each step plants under the feet
+        // instead of the sprite sliding across the ground.
+        java.util.List<BufferedImage> frames;
+        int fi;
+        if (moving && !bunnyWalkFrames.isEmpty()) {
+            frames = bunnyWalkFrames;
+            int stridePx = Math.max(8, drawW / 2);       // panel px per step
+            int travelled = Math.abs(cx - START_X);
+            fi = (travelled / stridePx) % frames.size();
+        } else {
+            frames = bunnyIdleFrames.isEmpty() ? bunnyWalkFrames : bunnyIdleFrames;
+            fi = (int) ((titleMillis / BUNNY_FRAME_MS) % Math.max(1, frames.size()));
+        }
         BufferedImage img = frames.get(Math.min(fi, frames.size() - 1));
 
         int bx = cx - drawW / 2;
@@ -4050,64 +4070,8 @@ class GamePanel extends JPanel implements Runnable {
         t2.dispose();
         g2d.drawImage(tinted, bx, by, null);
 
-        // Fog band drifting over the upper third (the face) so it stays hidden.
-        paintBunnyFog(g2d, bx, by, drawW, drawH);
-
         if (prev != null) {
             g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
-        }
-    }
-
-    /**
-     * 8-bit fog over the bunny's head. Rather than soft ovals we stamp a grid of chunky
-     * squares whose density comes from two drifting sine fields, then cap it with a
-     * darker, more solid block band right over the face so the head never reads through.
-     * All rects are quantised to a fixed {@code B} (block size) so the smoke is pixelated.
-     */
-    private void paintBunnyFog(Graphics2D g2d, int bx, int by, int drawW, int drawH) {
-        int B = 8;                                   // fog "pixel" size
-        int fogTop = by - (int) (drawH * 0.10);      // start a bit above the head
-        int fogBot = by + (int) (drawH * 0.46);      // cover roughly the upper half
-        int fogLeft = bx - 2 * B;
-        int fogRight = bx + drawW + 2 * B;
-        double tsec = titleMillis / 1000.0;
-
-        Object prevAA = g2d.getRenderingHint(RenderingHints.KEY_ANTIALIASING);
-        g2d.setRenderingHint(RenderingHints.KEY_ANTIALIASING,
-                RenderingHints.VALUE_ANTIALIAS_OFF);
-
-        java.awt.Color core = new java.awt.Color(12, 13, 22);   // opaque-ish dark smoke
-        for (int gy = fogTop; gy < fogBot; gy += B) {
-            for (int gx = fogLeft; gx < fogRight; gx += B) {
-                // Two low-frequency drifting waves -> blobby coverage; a vertical fade so
-                // the smoke is densest over the face and thins toward its lower edge.
-                double w1 = Math.sin(gx * 0.06 + tsec * 0.9) + Math.sin(gy * 0.08 - tsec * 0.6);
-                double w2 = Math.sin((gx + gy) * 0.05 + tsec * 0.5);
-                double vfade = 1.0 - ((double) (gy - fogTop) / (fogBot - fogTop)) * 0.55;
-                double d = (w1 * 0.5 + w2 * 0.5 + 1.2) * vfade; // ~0..1.7
-                int a = (int) Math.max(0, Math.min(235, d * 175));
-                if (a < 40) {
-                    continue; // gaps between the puffs let a little bunny show at edges
-                }
-                g2d.setColor(new java.awt.Color(core.getRed(), core.getGreen(),
-                        core.getBlue(), a));
-                g2d.fillRect(gx, gy, B, B);
-            }
-        }
-
-        // Solid dark block band across the face so it is unmistakably hidden.
-        int faceTop = by + (int) (drawH * 0.06);
-        int faceH = (int) (drawH * 0.22);
-        g2d.setColor(new java.awt.Color(10, 11, 18, 210));
-        g2d.fillRect(bx - B, faceTop, drawW + 2 * B, faceH);
-        // A couple brighter grey wisps along the band edges for depth.
-        g2d.setColor(new java.awt.Color(40, 44, 60, 120));
-        int wispY = faceTop + (int) (faceH * 0.5) + (int) (Math.sin(tsec * 0.8) * B);
-        g2d.fillRect(bx - 2 * B, wispY, (int) (drawW * 0.5), B);
-        g2d.fillRect(bx + drawW - (int) (drawW * 0.4), wispY - B, (int) (drawW * 0.6), B);
-
-        if (prevAA != null) {
-            g2d.setRenderingHint(RenderingHints.KEY_ANTIALIASING, prevAA);
         }
     }
 
