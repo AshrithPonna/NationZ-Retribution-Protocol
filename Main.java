@@ -1201,6 +1201,31 @@ class Player {
         flickerClock = 0;
     }
 
+    /**
+     * Hard-resets the survivor to a fresh start-of-run state at (worldX, worldY): full
+     * health, standing pose, no pending combat/FX, facing down. Used when quitting the
+     * revive minigame back to the title so a re-entered run begins clean.
+     */
+    public void resetForNewGame(int worldX, int worldY) {
+        this.x = worldX;
+        this.y = worldY;
+        dead = false;
+        health = MAX_HEALTH;
+        attacking = false;
+        blocking = false;
+        hurting = false;
+        moving = false;
+        attackJustStarted = false;
+        flickerMillis = 0;
+        flickerClock = 0;
+        hitFlashLatch = false;
+        ringMillis = 0;
+        blockHeldMillis = 0;
+        parryMillis = 0;
+        sparks.clear();
+        facing = Direction.DOWN;
+    }
+
     /** True (once) if a hit just landed this frame; consumed by the game loop. */
     public boolean consumeHitFlash() {
         boolean v = hitFlashLatch;
@@ -1372,8 +1397,12 @@ class Enemy {
     /** Retreat / reposition speed (map px/s). Kept under the player's 320 so it stays reachable. */
     private static final float WITCH_RETREAT_SPEED = 165f;
 
+    /** How long the witch holds still between two consecutive projectiles. */
+    private static final int WITCH_SHOT_WAIT_MS = 2000;
     /** How long the witch holds still after summoning, before its follow-up projectile. */
-    private static final int WITCH_SUMMON_WAIT_MS = 2000;
+    private static final int WITCH_SUMMON_WAIT_MS = 1000;
+    /** Projectiles fired one-at-a-time before the witch summons a pair, then repeats. */
+    private static final int WITCH_VOLLEY_SHOTS = 3;
     /** Cooldown after firing a projectile before the witch re-positions and attacks again. */
     private static final int WITCH_COOLDOWN_MS = 1500;
     /** Forced back-off the witch takes after every attack (so "it moves back after every attack"). */
@@ -1387,8 +1416,11 @@ class Enemy {
     private enum WitchPhase { ENGAGE, ATTACK_ANIM, RETREAT, WAIT }
 
     private WitchPhase witchPhase = WitchPhase.ENGAGE;
-    /** True while the next attack to run is the summon; false means the projectile fires next. */
-    private boolean witchNextIsSummon = true;
+    /** True while the next attack to run is the summon; false means the projectile fires next.
+     *  Starts on a projectile so the opening move is a volley of shots. */
+    private boolean witchNextIsSummon = false;
+    /** Projectiles still owed in the current volley; when it hits 0 the next swing summons. */
+    private int witchVolleyLeft = WITCH_VOLLEY_SHOTS;
     /** Countdown (ms) used by the RETREAT / WAIT phases. */
     private int witchTimer = 0;
     /** Latched for one frame when the witch should fade in two zombies (consumed by GamePanel). */
@@ -2134,13 +2166,22 @@ class Enemy {
                 witchTimer -= (int) deltaMillis;
                 if (witchTimer <= 0) {
                     if (witchNextIsSummon) {
-                        // Summon resolves, then a held pause before the follow-up shot.
+                        // Just finished a summon: open the next run of shots (one at a time).
                         witchNextIsSummon = false;
-                        witchPhase = WitchPhase.WAIT;
-                        witchTimer = WITCH_SUMMON_WAIT_MS;
-                    } else {
-                        witchNextIsSummon = true;
+                        witchVolleyLeft = WITCH_VOLLEY_SHOTS;
                         witchPhase = WitchPhase.ENGAGE;
+                    } else {
+                        // Just finished a shot. Count it; once 3 are spent the next swing
+                        // summons a pair, then the cycle repeats. Hold a 2s beat between
+                        // consecutive shots (WAIT → ENGAGE → fire).
+                        witchVolleyLeft--;
+                        if (witchVolleyLeft <= 0) {
+                            witchNextIsSummon = true;
+                            witchPhase = WitchPhase.ENGAGE;
+                        } else {
+                            witchPhase = WitchPhase.WAIT;
+                            witchTimer = WITCH_SHOT_WAIT_MS;
+                        }
                     }
                 }
                 return;
@@ -2419,9 +2460,9 @@ class GamePanel extends JPanel implements Runnable {
      * two main spawn locations ({@link #WAVE_SPAWN_POINTS}), each into whichever is free.
      */
     private static final int WAVE_INTRO_PAIR_KILLS = 2;     // gate: kill the opening pair first
-    private static final int WAVE_SPAWN_EVERY_MS = 4000;    // horde cadence: every 4 s
-    private static final int WAVE_SPAWN_MIN = 1;            // random batch: at least 1
-    private static final int WAVE_SPAWN_MAX = 3;            // random batch: at most 3
+    private static final int WAVE_SPAWN_EVERY_MS = 12000;   // horde cadence: every 12 s
+    private static final int WAVE_SPAWN_MIN = 2;            // fixed batch: a pair
+    private static final int WAVE_SPAWN_MAX = 2;            // fixed batch: a pair
     private static final int WAVE_SPAWN_POINTS = 2;         // drops only into the 2 main points
     private int waveKills = 0;
     /** ms since the player took control, and the countdown to the next director spawn. */
@@ -2654,6 +2695,10 @@ class GamePanel extends JPanel implements Runnable {
     private volatile java.awt.Rectangle heartClickRect = new java.awt.Rectangle();
     /** SKIP button shown during the intro dialogue cinematic; EDT-paint writes, click reads. */
     private volatile java.awt.Rectangle skipButtonRect = new java.awt.Rectangle();
+    /** SKIP button for the death→reanimate narrator dialogue (DIALOGUE phase only). */
+    private volatile java.awt.Rectangle deathSkipButtonRect = new java.awt.Rectangle();
+    /** QUIT button on the death→reanimate screens (DIALOGUE + MINIGAME) → title screen. */
+    private volatile java.awt.Rectangle deathQuitButtonRect = new java.awt.Rectangle();
     /** Health restored to the survivor when they reanimate. */
     private static final int REVIVE_HEALTH = 60;
     /** Per-frame drain (fraction/sec) of the heart blood meter while the player idles. */
@@ -2709,6 +2754,13 @@ class GamePanel extends JPanel implements Runnable {
     private boolean witchSpawned = false;         // loop-thread only
     /** Index into {@link #enemySpawns} of the left spawn point used by the witch. */
     private static final int WITCH_SPAWN_INDEX = 2; // {250,250}: leftmost point
+    /**
+     * Index into {@link #enemySpawns} of the RIGHT spawn point used for the second witch.
+     * After the initial solo witch dies, {@link #WITCH_SPAWN_INDEX} and this point each
+     * release one witch (a flanking pair); they keep respawning as a pair for the rest of
+     * Wave Two.
+     */
+    private static final int WITCH_SPAWN_INDEX2 = 3; // {1650,260}: rightmost-ish point
     private int introGraceMillis = -1;            // loop-thread only (-1 = not started)
     private static final int INTRO_ZOMBIE_DELAY_MS = 2000; // after first prompt
     private static final int INTRO_GRACE_MS = 0;           // game starts right after the last line
@@ -3296,13 +3348,16 @@ class GamePanel extends JPanel implements Runnable {
         camX += (targetX - camX) * k;
         camY += (targetY - camY) * k;
         // End the cinematic once the pull-out has (nearly) reached the wide view; the
-        // witch unfreezes here, i.e. after the zoom-out is visually complete.
+        // witch unfreezes here, i.e. after the zoom-out is visually complete. NOTE: we
+        // deliberately KEEP witchRef pointing at the live witch after the screech ends —
+        // the parry-reflect homing in updateWitchProjectiles relies on it to send a
+        // deflected bolt back at the witch. witchRef is only cleared when the witch is
+        // removed (clearFieldKeepWitch / quitToTitle) or it dies.
         if (witchScreechActive && witchPhase == 1 && camZoom <= CAM_WITCH_SETTLE) {
             witchScreechActive = false;
             if (witchRef != null) {
                 witchRef.setFrozen(false);
             }
-            witchRef = null;
         }
     }
 
@@ -3486,16 +3541,24 @@ class GamePanel extends JPanel implements Runnable {
                             respawnTimers[i] = -2; // slot is free; the director may refill it
                             waveKills++;
                             // Wave One: every kill immediately drops a fresh zombie back in
-                            // at the now-empty point, so the pressure never lets up. (Wave Two
-                            // leaves respawns to the timed director / screech flow, which is
-                            // why this is gated on waveNumber == 1: the witch slot stays clear.)
-                            if (waveNumber == 1 && enemySheet != null) {
+                            // at the now-empty point, so the pressure never lets up. This is
+                            // gated on waveNumber == 1 AND !waveOneFinished: once the finale
+                            // has fired, waveNumber is still 1 during the intermission, and
+                            // without the waveOneFinished guard each finale-killed zombie
+                            // would instantly respawn (two fresh zombies right before the
+                            // witch). The witch's own summons live in extraEnemies, so they
+                            // are unaffected by this gate.
+                            if (waveNumber == 1 && !waveOneFinished && enemySheet != null) {
                                 enemySlots[i] = new Enemy(enemySheet,
                                         enemySpawns[i][0], enemySpawns[i][1]);
                                 respawnTimers[i] = -1;
                             }
                         }
                     }
+                    // Wave Two escalation: once the last witch on the field has fully
+                    // vanished, release a fresh witch at EACH witch spawn point (a flanking
+                    // pair), and keep doing so every time both of the previous pair die.
+                    respawnWitchesIfNeeded();
                     resolveMelee();
                     resolveBlock();
                     updateWitch(deltaMillis);
@@ -3781,6 +3844,18 @@ class GamePanel extends JPanel implements Runnable {
                 fireWitchProjectile(e);
             }
         }
+        // Keep {@link #witchRef} pointed at a living witch. Now that Wave Two can field a
+        // PAIR at once, the parry-reflect homing and screech camera must follow whichever
+        // witch is still standing (witchRef may have been the one that just died).
+        if (witchRef == null || !witchRef.witchMode || witchRef.isDead()) {
+            witchRef = null;
+            for (Enemy e : enemySlots) {
+                if (e != null && e.witchMode && !e.isDead()) {
+                    witchRef = e;
+                    break;
+                }
+            }
+        }
         updateWitchProjectiles(deltaMillis);
         updateExtraEnemies(deltaMillis);
         updateWitchFx(deltaMillis);
@@ -3886,6 +3961,20 @@ class GamePanel extends JPanel implements Runnable {
                         player.triggerParryFx(p.x, p.y);
                         p.reflected = true;
                         healthSparklePendingMillis = PARRY_FX_DURATION;
+                        // Reverse the bolt toward the witch on THIS frame so the redirect is
+                        // instant (the top-of-loop homing only re-aims from the next tick).
+                        if (witchRef != null && !witchRef.isDead()) {
+                            float pdx = witchRef.getX() - p.x;
+                            float pdy = witchRef.getY() - p.y;
+                            float pl = (float) Math.sqrt(pdx * pdx + pdy * pdy);
+                            if (pl > 1e-3f) {
+                                p.vx = (pdx / pl) * WITCH_PROJ_SPEED;
+                                p.vy = (pdy / pl) * WITCH_PROJ_SPEED;
+                            }
+                        }
+                        // Play the impact burst at the deflect point so the parry reads as
+                        // a solid bat-back (the burst at the witch still fires on landing).
+                        impactFx.add(new ImpactFx(p.x, p.y));
                     } else {
                         player.takeDamage(p.damage);
                         it.remove();
@@ -5055,6 +5144,14 @@ class GamePanel extends JPanel implements Runnable {
                     player.revive(REVIVE_HEALTH, RESUME_FREEZE_MS);
                     deathOverlayMillis = 0;
                     heartFill = 0f;
+                    // Wave Two: wipe the witch's zombies/summons/bolts (but keep the boss)
+                    // so the survivor isn't instantly re-killed on respawn. Wave One: leave
+                    // the horde exactly as it was — the zombies STAY on the field after a
+                    // revive; the RESUME_FREEZE_MS grace window protects the survivor while
+                    // they regain control.
+                    if (waveNumber >= 2) {
+                        clearFieldKeepWitch();
+                    }
                     dialogueScript = RETURN_LINES;
                     dialogueIndex = 0;
                     dialogueLineMillis = 0;
@@ -5212,6 +5309,38 @@ class GamePanel extends JPanel implements Runnable {
     }
 
     /**
+     * Wave Two escalation. Once the initial solo witch (released by {@link
+     * #spawnWitchWithScreech}) has fully vanished, a fresh witch is dropped at EACH witch
+     * spawn point ({@link #WITCH_SPAWN_INDEX} and {@link #WITCH_SPAWN_INDEX2}) forming a
+     * flanking pair. From then on the pair keeps respawning at both points every time BOTH
+     * of the previous witches are gone — i.e. we only re-seed when no witch remains on the
+     * field at all (including one still playing its death/vanish animation). The recurring
+     * pair does NOT replay the screech cinematic; {@link #updateWitch} transparently
+     * re-points {@link #witchRef} at whichever spawned witch is alive.
+     */
+    private void respawnWitchesIfNeeded() {
+        if (waveNumber != 2 || witchSheet == null || enemySlots.length == 0) {
+            return;
+        }
+        // Wait until every witch (alive or dying) has cleared the field.
+        for (Enemy e : enemySlots) {
+            if (e != null && e.witchMode) {
+                return;
+            }
+        }
+        int first = Math.min(WITCH_SPAWN_INDEX, enemySlots.length - 1);
+        int second = Math.min(WITCH_SPAWN_INDEX2, enemySlots.length - 1);
+        enemySlots[first] = Enemy.createWitch(witchSheet,
+                enemySpawns[first][0], enemySpawns[first][1]);
+        respawnTimers[first] = -1;
+        if (second != first) {
+            enemySlots[second] = Enemy.createWitch(witchSheet,
+                    enemySpawns[second][0], enemySpawns[second][1]);
+            respawnTimers[second] = -1;
+        }
+    }
+
+    /**
      * Begins the witch screech cinematic: freeze the witch so it holds still, drive the
      * camera to push in on it, and play the one-line screech. When the line finishes the
      * camera eases back out; the witch unfreezes only after that pull-out has settled.
@@ -5233,6 +5362,119 @@ class GamePanel extends JPanel implements Runnable {
      */
     private void endWitchScreechZoom() {
         witchPhase = 1;                 // zoom back out; witch unfreezes once settled
+    }
+
+    /**
+     * Clears the hostile field for a revive: kills every ordinary zombie in the respawn
+     * slots, drops the witch's summons, and removes any in-flight witch projectiles so the
+     * survivor is not instantly re-killed while control returns. In Wave Two the witch
+     * itself is kept (it is the stage boss and keeps its stand-off distance); elsewhere
+     * there is no witch to worry about. The cleared slots stay free (respawnTimers = -2)
+     * so the wave flow can refill them normally.
+     */
+    private void clearFieldKeepWitch() {
+        for (int i = 0; i < enemySlots.length; i++) {
+            Enemy e = enemySlots[i];
+            if (e == null || e.witchMode) {
+                continue;
+            }
+            e.kill();
+            enemySlots[i] = null;
+            respawnTimers[i] = -2;
+        }
+        extraEnemies.clear();
+        witchProjectiles.clear();
+        summonFx.clear();
+        impactFx.clear();
+    }
+
+    /**
+     * Quits the revive minigame back to the title screen. Resets the survivor, clears the
+     * whole run state (enemies, witch, coins, FX, wave + cinematic clocks), and re-enters
+     * {@link GameState#TITLE} fully settled so the bunny/buttons show without replaying
+     * the intro animation. Safe from the EDT (click handler): every field written here is
+     * either volatile or only read by the loop thread once {@code state != PLAYING}, and
+     * the world update is gated on {@code state == PLAYING}.
+     */
+    private void quitToTitle() {
+        if (player != null) {
+            player.resetForNewGame(960, 760);
+        }
+        // Clear the field (incl. any witch) and all transient effects.
+        for (int i = 0; i < enemySlots.length; i++) {
+            enemySlots[i] = null;
+            respawnTimers[i] = -2;
+        }
+        extraEnemies.clear();
+        witchProjectiles.clear();
+        summonFx.clear();
+        impactFx.clear();
+        coins.clear();
+        // Reset the death→reanimate flow.
+        deathPhase = DeathPhase.NONE;
+        deathPhaseMillis = 0;
+        deathWashMillis = 0;
+        deathOverlayMillis = 0;
+        heartFill = 0f;
+        heartHoldMillis = 0;
+        heartClickRect = new java.awt.Rectangle();
+        deathSkipButtonRect = new java.awt.Rectangle();
+        deathQuitButtonRect = new java.awt.Rectangle();
+        // Reset wave / director / cinematic state for a fresh run.
+        waveNumber = 0;
+        waveBannerText = "Wave One: The Apocalypse";
+        waveCountdownMs = WAVE_COUNTDOWN_MS;
+        waveOverlayActive = false;
+        waveOverlayMillis = 0;
+        shakeX = 0;
+        shakeY = 0;
+        waveKills = 0;
+        waveElapsedMillis = 0;
+        waveSpawnTimerMillis = WAVE_SPAWN_EVERY_MS;
+        waveSpawnCursor = 0;
+        waveDirectorArmed = false;
+        waveReleased = false;
+        waveOneFinished = false;
+        witchSpawned = false;
+        witchRef = null;
+        witchScreechActive = false;
+        witchPhase = 0;
+        // Reset the intro / dialogue machinery.
+        scriptedDialogue = false;
+        scriptedScript = null;
+        scriptedDialogueOnComplete = null;
+        controlsEnabled = false;
+        dialogueTriggered = false;
+        dialogueActive = false;
+        dialogueIndex = 0;
+        dialogueLineMillis = 0;
+        dialogueScript = DIALOGUE_LINES;
+        panelUptimeMillis = 0;
+        introZombieSpawned = false;
+        introFocus = 0;
+        introGraceMillis = -1;
+        if (mapImage != null) {
+            camX = mapImage.getWidth() / 2.0;
+            camY = mapImage.getHeight() / 2.0;
+        }
+        camZoom = 1.0;
+        transitionMillis = 0;
+        input.setLocked(false);
+        // Fully settled title so returning does not replay the bunny walk-in.
+        titleMillis = TITLE_SETTLED_MS;
+        state = GameState.TITLE;
+    }
+
+    /**
+     * Goes straight to the heart-fill {@link DeathPhase#MINIGAME}, skipping any remaining
+     * narrator dialogue. Shared by the SKIP button.
+     */
+    private void enterDeathMinigame() {
+        if (deathPhase == DeathPhase.DIALOGUE) {
+            dialogueActive = false;
+            deathPhase = DeathPhase.MINIGAME;
+            deathPhaseMillis = 0;
+        }
     }
 
     /**
@@ -5734,6 +5976,40 @@ class GamePanel extends JPanel implements Runnable {
 
         heartClickRect = new java.awt.Rectangle((int) (cx - size / 2f),
                 (int) (cy - size / 2f), hs, hs);
+
+        // Death-flow buttons. SKIP only while the narrator is still talking; QUIT is
+        // always available so the player can abandon the run from either screen. They
+        // sit in the bottom-right corner, mirroring the intro cinematic's SKIP button.
+        paintDeathFlowButtons(g2d, panelW, panelH);
+    }
+
+    /**
+     * Draws the SKIP / QUIT buttons shown over the death→reanimate screens. SKIP jumps
+     * past the narrator dialogue straight into the heart-fill minigame and is shown only
+     * during {@link DeathPhase#DIALOGUE}; QUIT abandons the run and returns to the title
+     * and is shown during both {@link DeathPhase#DIALOGUE} and {@link DeathPhase#MINIGAME}.
+     * Stores the hit-rects as volatiles for {@link #handlePlayingClick}.
+     */
+    private void paintDeathFlowButtons(Graphics2D g2d, int panelW, int panelH) {
+        // SKIP sits bottom-LEFT, QUIT bottom-RIGHT so the two never overlap and the
+        // heart stays clear in the centre. Both use the same button style (primary=false)
+        // so the label font size is identical across the pair. QUIT always shows; SKIP only
+        // during the narrator dialogue.
+        final int w = 150, h = 44, margin = 22;
+        deathQuitButtonRect = new java.awt.Rectangle(
+                panelW - margin - w, panelH - margin - h, w, h);
+        if (deathPhase == DeathPhase.DIALOGUE) {
+            deathSkipButtonRect = new java.awt.Rectangle(
+                    margin, panelH - margin - h, w, h);
+            paintPixelButton(g2d, deathSkipButtonRect, "SKIP", 255, false);
+            paintPixelButton(g2d, deathQuitButtonRect, "QUIT", 255, false);
+        } else if (deathPhase == DeathPhase.MINIGAME) {
+            deathSkipButtonRect = new java.awt.Rectangle();
+            paintPixelButton(g2d, deathQuitButtonRect, "QUIT", 255, false);
+        } else {
+            deathSkipButtonRect = new java.awt.Rectangle();
+            deathQuitButtonRect = new java.awt.Rectangle();
+        }
     }
 
     /** Back-easing for the heart's overshoot "pop" (grows past 1 then settles). */
@@ -6211,6 +6487,17 @@ class GamePanel extends JPanel implements Runnable {
         // The heart is on-screen and fillable during both the narrator dialogue and the
         // minigame, so clicks count in either phase (matching what paintDeathSequence draws).
         if (deathPhase == DeathPhase.DIALOGUE || deathPhase == DeathPhase.MINIGAME) {
+            // QUIT first: abandoning the run outranks tapping the heart (no overlap).
+            if (deathQuitButtonRect.contains(p)) {
+                quitToTitle();
+                return;
+            }
+            // SKIP: only while the narrator dialogue is on screen; jumps to the heart-fill
+            // minigame without filling the heart.
+            if (deathPhase == DeathPhase.DIALOGUE && deathSkipButtonRect.contains(p)) {
+                enterDeathMinigame();
+                return;
+            }
             if (heartClickRect.contains(p)) {
                 heartFill += HEART_CLICK_GAIN;
                 if (heartFill > 1f) {
