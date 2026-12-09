@@ -1318,7 +1318,9 @@ class Enemy {
         }
     }
     private static final Layout ZOMBIE_LAYOUT = new Layout(0, 4, 5, 10, 11, 15, 16, 29, 30, 39);
-    private static final Layout WITCH_LAYOUT  = new Layout(0, 6, 7, 12, 13, 20, 21, 31, 32, 39);
+    // Death range 0..5: frames 0-1 crouch, 2 kneel, 3-5 lying on the ground. Frame 6 is a
+    // standing pose again, so ending the death clip at 5 keeps her collapsed (was 6 = standing).
+    private static final Layout WITCH_LAYOUT  = new Layout(0, 5, 7, 12, 13, 20, 21, 31, 32, 39);
 
     private final Layout layout;
 
@@ -2349,6 +2351,40 @@ class CoinPickup {
 }
 
 /**
+ * A rare Power-Up pickup dropped (alongside a coin) in Wave Two. It first lands and plays
+ * its idle loop — PowerUpAsset frames 1-4 (row 0 of the 4x2 sheet) — spinning on the ground
+ * until the player wanders within {@link GamePanel#POWERUP_PICK_RANGE}. Once collected it
+ * plays frames 5-8 (row 1, the "collect" animation) while travelling in a STRAIGHT line
+ * from its ground spot directly into the player, then triggers the weapon-choice freeze.
+ * Positions are in map-image pixel space (like {@link CoinPickup}).
+ */
+class PowerUpPickup {
+    /** Lifecycle states. */
+    static final int IDLE = 0;     // landed, looping frames 1-4 on the ground
+    static final int COLLECT = 1;  // travelling to the player on frames 5-8
+    static final int DONE = 2;     // absorbed; the choice flow has been triggered
+
+    float x;
+    float y;
+    float startX;   // where the linear collect path begins
+    float startY;
+    /** ms accumulator for the current frame advance. */
+    int animClock = 0;
+    /** Frame index within the active animation (0..3). */
+    int frame = 0;
+    /** 0..1 progress along the straight collect line toward the player. */
+    float travel = 0f;
+    int state = IDLE;
+
+    PowerUpPickup(float x, float y) {
+        this.x = x;
+        this.y = y;
+        this.startX = x;
+        this.startY = y;
+    }
+}
+
+/**
  * A single witch projectile: travels in a straight line at a fixed velocity toward the
  * spot the player was standing when it was fired. The player can dodge by moving; it is
  * parryable (the guard deflects it back at the witch) but cannot be blocked. Positions
@@ -2602,6 +2638,33 @@ class GamePanel extends JPanel implements Runnable {
     private final java.util.List<BufferedImage> coinSpin = new java.util.ArrayList<>();
     private final java.util.List<BufferedImage> coinSparkle = new java.util.ArrayList<>();
     private final java.util.List<CoinPickup> coins = new java.util.ArrayList<>();
+
+    // ---- Power-Up pickup + weapon-choice runtime state --------------------------------
+    /** Idle loop = PowerUpAsset frames 1-4 (row 0); collect burst = frames 5-8 (row 1). */
+    private final java.util.List<BufferedImage> powerUpIdle = new java.util.ArrayList<>();
+    private final java.util.List<BufferedImage> powerUpCollect = new java.util.ArrayList<>();
+    /** The centered PowerUpAnimationAsset reveal frames (played during REVEALING). */
+    private final java.util.List<BufferedImage> powerUpReveal = new java.util.ArrayList<>();
+    /** Aspect ratio (w/h) of one PowerUpAnimationAsset tile, for centered sizing. */
+    private float powerUpRevealAspect = 1f;
+    /** Live ground power-ups awaiting collection. */
+    private final java.util.List<PowerUpPickup> powerUps = new java.util.ArrayList<>();
+    /** Current weapon-choice flow stage (world is frozen while not {@code NONE}). */
+    private volatile PowerUpStage powerUpStage = PowerUpStage.NONE;
+    /** The single power-up driving the active collect/reveal (null when idle). */
+    private PowerUpPickup activePowerUp = null;
+    /** Index into {@link #POWERUP_WEAPONS} chosen for the current prompt. */
+    private int powerUpChoice = -1;
+    /** True once Wave Two's guaranteed first-kill power-up has dropped; resets each Wave Two. */
+    private boolean powerUpFirstDropDone = false;
+    /** ms clock for the centered reveal animation. */
+    private int powerUpRevealClock = 0;
+    /** ms clock used to drive the rainbow/wave text animation in the prompt. */
+    private long powerUpPromptMillis = 0;
+    /** Accept / Deny hit-rects (written in paint, read by the click handler). */
+    private volatile java.awt.Rectangle powerUpAcceptRect = new java.awt.Rectangle();
+    private volatile java.awt.Rectangle powerUpDenyRect = new java.awt.Rectangle();
+
     /** Draw size (map px) of the 16x16 source coin tiles. */
     private static final int COIN_DRAW_SIZE = 56;
     /** Centre-to-centre distance within which a coin starts homing on the player. */
@@ -2614,6 +2677,53 @@ class GamePanel extends JPanel implements Runnable {
     private static final int COIN_SPARKLE_MS = 70;
     /** Speed the spin animation advances at (ms per frame). */
     private static final int COIN_SPIN_MS = 90;
+
+    // ---- Power-Up pickup + weapon-choice flow ---------------------------------------
+    /** Centre-to-centre distance (map px) within which a landed power-up starts collecting. */
+    private static final float POWERUP_PICK_RANGE = 170f;
+    /** Ground draw size (map px) of the 80x80 source power-up tiles. */
+    private static final int POWERUP_DRAW_SIZE = 64;
+    /** ms per idle frame (PowerUpAsset frames 1-4 loop). */
+    private static final int POWERUP_IDLE_MS = 160;
+    /** ms per collect frame (PowerUpAsset frames 5-8), also the collect travel duration. */
+    private static final int POWERUP_COLLECT_MS = 110;
+    /** ms per reveal frame (PowerUpAnimationAsset). */
+    private static final int POWERUP_REVEAL_MS = 130;
+    /** Fraction of the panel height the centered reveal animation is sized to. */
+    private static final double POWERUP_REVEAL_FRAC = 0.42;
+    /** Chance (out of 1000) that a Wave Two kill drops a power-up in addition to its coin. */
+    private static final int POWERUP_DROP_PERMILLE = 140;
+
+    /** ms for the gray wash (and reveal animation) to fade in. */
+    private static final int POWERUP_BG_FADE_MS = 420;
+    /** ms for the prompt text + buttons to fade in (and back out on a click). */
+    private static final int POWERUP_PROMPT_FADE_MS = 340;
+    /** how long (ms) the world stays frozen after the outro animation finishes. */
+    private static final int POWERUP_RESUME_HOLD_MS = 1000;
+    /**
+     * Index into the reveal sheet where the first half (played before the prompt) ends.
+     * The frames from here to the end are the "rest" played after Accept/Deny.
+     */
+    private static final int POWERUP_REVEAL_SPLIT = 8;
+
+    /** The three selectable weapons (the reveal prompt shows ONE, picked at random). */
+    private static final String[] POWERUP_WEAPONS = {
+        "MISSILE LAUNCHER", "SNIPER", "SUBMACHINE GUN"
+    };
+
+    /**
+     * Stages of the power-up weapon-choice flow. {@link #NONE} means no flow is active.
+     * While anything but {@link #NONE} is set the world is frozen (enemies and the player
+     * stop) and the survivor's input is locked.
+     */
+    private enum PowerUpStage {
+        NONE,
+        COLLECTING, // power-up is being absorbed (linear fly-to-player)
+        REVEALING,  // first half of PowerUpAnimationAsset plays + wash fades in
+        CHOOSING,   // animation held; weapon-name + Accept/Deny prompt is up
+        OUTRO,      // prompt/wash fade out, the rest of the animation plays
+        WAITING     // animation done; brief freeze before control returns
+    }
 
     /** On-screen (px) size of the HUD heart/coin icons (enlarged so the heart matches
      *  the coin) and the pixel digit cell. */
@@ -3025,6 +3135,7 @@ class GamePanel extends JPanel implements Runnable {
         loadBunnyFrames();
         loadWitchSheet();
         loadWitchFx();
+        loadPowerUpFx();
         player.loadParryFrames(Main.SPRITE_DIR + "/ParryAsset.png", 8, 2);
     }
 
@@ -3066,6 +3177,40 @@ class GamePanel extends JPanel implements Runnable {
                 impactFrames, a, "Witch projectile impact");
         if (a[0] > 0f) {
             impactAspect = a[0];
+        }
+    }
+
+    /**
+     * Loads the two power-up sheets (best-effort; missing files simply leave the relevant
+     * lists empty so the feature silently no-ops):
+     * <ul>
+     *   <li>{@code PowerUpAsset.png} (320x80 = 4x2 grid of 80x80 tiles). Row 0 holds the
+     *       four idle/land frames (1-4) and row 1 the four collect frames (5-8).</li>
+     *   <li>{@code PowerUpAnimationAsset.png} (448x144 = 8x2 grid of 56x72 tiles), the
+     *       centered reveal animation played while the world is frozen.</li>
+     * </ul>
+     */
+    private void loadPowerUpFx() {
+        try {
+            BufferedImage sheet = ImageIO.read(new File(Main.SPRITE_DIR + "/PowerUpAsset.png"));
+            if (sheet != null) {
+                int tw = sheet.getWidth() / 4;
+                int th = sheet.getHeight() / 2;
+                if (tw > 0 && th > 0) {
+                    for (int c = 0; c < 4; c++) {
+                        powerUpIdle.add(cropTile(sheet, c, 0, tw, th));
+                        powerUpCollect.add(cropTile(sheet, c, 1, tw, th));
+                    }
+                }
+            }
+        } catch (IOException e) {
+            System.err.println("PowerUpAsset sheet not loaded: " + e.getMessage());
+        }
+        float[] a = new float[1];
+        sliceGrid(Main.SPRITE_DIR + "/PowerUpAnimationAsset.png", 8, 2,
+                powerUpReveal, a, "PowerUp reveal");
+        if (a[0] > 0f) {
+            powerUpRevealAspect = a[0];
         }
     }
 
@@ -3525,7 +3670,8 @@ class GamePanel extends JPanel implements Runnable {
                 // Zombies, coins and combat only run once the player has taken control,
                 // and stay frozen for the whole death→reanimate sequence (including the
                 // 2s resume window where the survivor flickers but the world is paused).
-                if (controlsEnabled && deathPhase == DeathPhase.NONE) {
+                if (controlsEnabled && deathPhase == DeathPhase.NONE
+                        && powerUpStage == PowerUpStage.NONE) {
                     // Update every live zombie. A zombie that has fully vanished drops its
                     // coin, frees its slot, and re-arms that slot's respawn timer. Each clear
                     // counts toward Wave One escalation (more simultaneous zombies over time).
@@ -3537,6 +3683,7 @@ class GamePanel extends JPanel implements Runnable {
                         e.update(deltaMillis, player, mapImage.getWidth(), mapImage.getHeight());
                         if (e.isGone()) {
                             coins.add(new CoinPickup(e.getX(), e.getY()));
+                            maybeDropPowerUp(e.getX(), e.getY());
                             enemySlots[i] = null;
                             respawnTimers[i] = -2; // slot is free; the director may refill it
                             waveKills++;
@@ -3566,6 +3713,11 @@ class GamePanel extends JPanel implements Runnable {
                     updateWaveSpawns(deltaMillis);
                     updateHealthSparkle(deltaMillis);
                 }
+                // The power-up weapon-choice flow runs on its OWN clock: it drives the
+                // collect fly-to-player, the centered reveal, and the Accept/Deny prompt,
+                // and freezes the rest of the world (the block above is gated off) while
+                // powerUpStage != NONE.
+                updatePowerUps(deltaMillis);
                 tickOverlays(deltaMillis);
             }
             repaint();
@@ -3660,6 +3812,146 @@ class GamePanel extends JPanel implements Runnable {
         }
     }
 
+    /**
+     * Called whenever any enemy (slot zombie or witch-summoned extra) fully vanishes in
+     * Wave Two. The first such kill of the wave always drops a power-up; later kills drop
+     * one at {@link #POWERUP_DROP_PERMILLE} odds. Skipped while a power-up flow is already
+     * running so drops never stack.
+     */
+    private void maybeDropPowerUp(float x, float y) {
+        if (waveNumber != 2 || powerUpIdle.isEmpty() || powerUpStage != PowerUpStage.NONE) {
+            return;
+        }
+        boolean guaranteed = !powerUpFirstDropDone;
+        if (guaranteed || waveRandom.nextInt(1000) < POWERUP_DROP_PERMILLE) {
+            powerUps.add(new PowerUpPickup(x, y));
+            powerUpFirstDropDone = true;
+        }
+    }
+
+    /**
+     * Drives the power-up weapon-choice flow on its own clock (independent of the main
+     * world update, which is gated off while {@link #powerUpStage} is not {@code NONE}).
+     *
+     * <p>Stages: an {@code IDLE} power-up spins its frames 1-4 on the ground; when the
+     * player wanders within {@link #POWERUP_PICK_RANGE} it enters {@code COLLECTING},
+     * playing frames 5-8 while travelling in a straight line into the survivor and
+     * freezing the world (input locked). On absorption the centered
+     * {@code PowerUpAnimationAsset} plays ({@code REVEALING}), then the Accept/Deny
+     * prompt is shown ({@code CHOOSING}) until the player clicks. Accepting grants the
+     * (not-yet-implemented) weapon; denying simply resumes. Either way the freeze lifts.
+     */
+    private void updatePowerUps(long deltaMillis) {
+        int dt = (int) deltaMillis;
+        float px = player != null ? player.getX() : 0f;
+        float py = player != null ? player.getY() : 0f;
+
+        // Always animate every idle power-up on the ground (and let a fresh one trigger the
+        // collect only when no flow is already running).
+        if (powerUpStage == PowerUpStage.NONE) {
+            for (PowerUpPickup pu : powerUps) {
+                if (pu.state != PowerUpPickup.IDLE) {
+                    continue;
+                }
+                if (!powerUpIdle.isEmpty()) {
+                    pu.animClock += dt;
+                    while (pu.animClock >= POWERUP_IDLE_MS) {
+                        pu.animClock -= POWERUP_IDLE_MS;
+                        pu.frame = (pu.frame + 1) % powerUpIdle.size();
+                    }
+                }
+                if (dist(pu.x, pu.y, px, py) <= POWERUP_PICK_RANGE) {
+                    beginPowerUpCollect(pu);
+                    break; // only one flow at a time
+                }
+            }
+        }
+
+        if (powerUpStage == PowerUpStage.COLLECTING && activePowerUp != null) {
+            PowerUpPickup pu = activePowerUp;
+            pu.animClock += dt;
+            int frames = Math.max(1, powerUpCollect.size());
+            while (pu.animClock >= POWERUP_COLLECT_MS) {
+                pu.animClock -= POWERUP_COLLECT_MS;
+                pu.frame++;
+            }
+            pu.travel = Math.min(1f, pu.frame / (float) frames);
+            // Straight-line lerp from the spot it was grabbed at into the player.
+            pu.x = pu.startX + (px - pu.startX) * pu.travel;
+            pu.y = pu.startY + (py - pu.startY) * pu.travel;
+            if (pu.frame >= frames) {
+                powerUps.remove(pu);
+                activePowerUp = null;
+                powerUpStage = PowerUpStage.REVEALING;
+                powerUpRevealClock = 0;
+            }
+        } else if (powerUpStage == PowerUpStage.REVEALING) {
+            powerUpRevealClock += dt;
+            // Play only the FIRST half of the sheet, then hold on that last frame while the
+            // prompt is shown. The "rest" of the sheet plays after Accept/Deny (see OUTRO).
+            int split = Math.min(POWERUP_REVEAL_SPLIT, powerUpReveal.size());
+            int total = Math.max(1, split) * POWERUP_REVEAL_MS;
+            if (powerUpRevealClock >= total) {
+                powerUpStage = PowerUpStage.CHOOSING;
+                powerUpPromptMillis = 0;
+                powerUpChoice = waveRandom.nextInt(POWERUP_WEAPONS.length);
+            }
+        } else if (powerUpStage == PowerUpStage.CHOOSING) {
+            powerUpPromptMillis += deltaMillis;
+            // The prompt waits for an Accept/Deny click (handled in handlePlayingClick).
+        } else if (powerUpStage == PowerUpStage.OUTRO) {
+            powerUpRevealClock += dt;
+            int split = Math.min(POWERUP_REVEAL_SPLIT, powerUpReveal.size());
+            int restFrames = Math.max(1, powerUpReveal.size() - split);
+            if (powerUpRevealClock >= restFrames * POWERUP_REVEAL_MS) {
+                powerUpStage = PowerUpStage.WAITING;
+                powerUpRevealClock = 0;
+            }
+        } else if (powerUpStage == PowerUpStage.WAITING) {
+            powerUpRevealClock += dt;
+            if (powerUpRevealClock >= POWERUP_RESUME_HOLD_MS) {
+                // Reveal fully finished + held one second: lift the freeze.
+                powerUpStage = PowerUpStage.NONE;
+                activePowerUp = null;
+                powerUpChoice = -1;
+                controlsEnabled = true;
+                input.setLocked(false);
+            }
+        }
+    }
+
+    /** Starts a collect: freeze the world (lock input) and lock the active power-up. */
+    private void beginPowerUpCollect(PowerUpPickup pu) {
+        pu.state = PowerUpPickup.COLLECT;
+        pu.animClock = 0;
+        pu.frame = 0;
+        pu.travel = 0f;
+        pu.startX = pu.x;
+        pu.startY = pu.y;
+        activePowerUp = pu;
+        powerUpStage = PowerUpStage.COLLECTING;
+        // Stop the survivor from moving; enemies are already frozen by the stage gate.
+        controlsEnabled = false;
+        input.setLocked(true);
+    }
+
+    /**
+     * Resolves the weapon-choice prompt. {@code accept} is currently recorded but unused
+     * (the weapon itself is a follow-up); either way the freeze lifts and play resumes.
+     */
+    private void resolvePowerUpChoice(boolean accept) {
+        // TODO: grant the chosen weapon (POWERUP_WEAPONS[powerUpChoice]) when accept.
+        // Either way, dismiss the prompt: the wash/text/buttons fade out and the REST of the
+        // reveal animation plays (OUTRO), then a short freeze before control returns (WAITING).
+        if (powerUpStage != PowerUpStage.CHOOSING) {
+            return;
+        }
+        // Restart the reveal clock for the outro so it begins at the split frame.
+        powerUpRevealClock = 0;
+        powerUpPromptMillis = 0; // drives the prompt fade-out in the painter
+        powerUpStage = PowerUpStage.OUTRO;
+    }
+
     /** Plain Euclidean distance in map pixels. */
     private static float dist(float ax, float ay, float bx, float by) {
         float dx = ax - bx;
@@ -3694,6 +3986,35 @@ class GamePanel extends JPanel implements Runnable {
             }
             int sx = offsetX + (int) Math.round(c.x * scale);
             int sy = offsetY + (int) Math.round(c.y * scale);
+            g2d.drawImage(img, sx - size / 2, sy - size / 2, size, size, null);
+        }
+        if (prevInterp != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prevInterp);
+        }
+    }
+
+    /**
+     * Draws every live power-up with nearest-neighbour scaling: idle ones loop frames
+     * 1-4 on the ground, the active one plays the 5-8 collect burst as it flies into the
+     * survivor. No-op when there is nothing on the field.
+     */
+    private void drawPowerUps(Graphics2D g2d) {
+        if (powerUps.isEmpty() || (powerUpIdle.isEmpty() && powerUpCollect.isEmpty())) {
+            return;
+        }
+        Object prevInterp = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        int size = Math.max(1, (int) Math.round(POWERUP_DRAW_SIZE * scale));
+        for (PowerUpPickup pu : powerUps) {
+            java.util.List<BufferedImage> frames =
+                    pu.state == PowerUpPickup.COLLECT ? powerUpCollect : powerUpIdle;
+            if (frames.isEmpty()) {
+                continue;
+            }
+            BufferedImage img = frames.get(Math.min(pu.frame, frames.size() - 1) % frames.size());
+            int sx = offsetX + (int) Math.round(pu.x * scale);
+            int sy = offsetY + (int) Math.round(pu.y * scale);
             g2d.drawImage(img, sx - size / 2, sy - size / 2, size, size, null);
         }
         if (prevInterp != null) {
@@ -4004,6 +4325,7 @@ class GamePanel extends JPanel implements Runnable {
                     mapImage != null ? mapImage.getHeight() : 0);
             if (e.isGone()) {
                 coins.add(new CoinPickup(e.getX(), e.getY()));
+                maybeDropPowerUp(e.getX(), e.getY());
                 it.remove();
             }
         }
@@ -4168,6 +4490,8 @@ class GamePanel extends JPanel implements Runnable {
         paintSkipButton(g2d, panelW, panelH);
         // Wave One title card + countdown (drawn above everything, centred top).
         paintWaveOverlay(g2d, panelW, panelH);
+        // Power-Up weapon-choice overlay (centred reveal + Accept/Deny), topmost.
+        paintPowerUpOverlay(g2d, panelW, panelH);
         g2d.dispose();
     }
 
@@ -4285,6 +4609,8 @@ class GamePanel extends JPanel implements Runnable {
         paintCommunicationBubble(g2d);
         // Coin pickups lie on the floor: drawn over the scene, under the FX/HUD.
         drawCoins(g2d);
+        // Power-ups (idle on the ground + the one flying into the player) sit with coins.
+        drawPowerUps(g2d);
         // The walkable arena's boundary line (world-space, so it tracks the camera).
         paintArenaBorder(g2d);
     }
@@ -5284,6 +5610,7 @@ class GamePanel extends JPanel implements Runnable {
         waveSpawnTimerMillis = WAVE_SPAWN_EVERY_MS;
         waveSpawnCursor = 0;
         waveReleased = true;
+        powerUpFirstDropDone = false; // guarantee a power-up on this wave's first kill
         spawnWitchWithScreech();
     }
 
@@ -5386,6 +5713,12 @@ class GamePanel extends JPanel implements Runnable {
         witchProjectiles.clear();
         summonFx.clear();
         impactFx.clear();
+        // Drop any pending power-up pickup and make sure the choice flow is not left
+        // freezing the world across the revive.
+        powerUps.clear();
+        activePowerUp = null;
+        powerUpStage = PowerUpStage.NONE;
+        powerUpChoice = -1;
     }
 
     /**
@@ -5410,6 +5743,11 @@ class GamePanel extends JPanel implements Runnable {
         summonFx.clear();
         impactFx.clear();
         coins.clear();
+        // Drop any pending power-up pickup and clear the choice flow.
+        powerUps.clear();
+        activePowerUp = null;
+        powerUpStage = PowerUpStage.NONE;
+        powerUpChoice = -1;
         // Reset the death→reanimate flow.
         deathPhase = DeathPhase.NONE;
         deathPhaseMillis = 0;
@@ -6380,6 +6718,92 @@ class GamePanel extends JPanel implements Runnable {
         }
     }
 
+    /**
+     * Draws the power-up weapon-choice overlay (topmost, over the frozen world). While
+     * {@link PowerUpStage#REVEALING} the centered PowerUpAnimationAsset plays (enlarged to
+     * about {@link #POWERUP_REVEAL_FRAC} of the panel height, no further). While {@link
+     * PowerUpStage#CHOOSING} it shows "POWER-UP:" then ONE of the three weapon names in a
+     * rainbow-animated, wavy pixel font, with Accept / Deny pixel buttons beneath. Clears
+     * both button rects when nothing is active so stale hits cannot leak into other states.
+     */
+    private void paintPowerUpOverlay(Graphics2D g2d, int panelW, int panelH) {
+        if (powerUpStage == PowerUpStage.NONE) {
+            powerUpAcceptRect = new java.awt.Rectangle();
+            powerUpDenyRect = new java.awt.Rectangle();
+            return;
+        }
+        // Dim the frozen world behind the overlay so the choice reads clearly.
+        Graphics2D wash = (Graphics2D) g2d.create();
+        wash.setColor(new java.awt.Color(0, 0, 0, 150));
+        wash.fillRect(0, 0, panelW, panelH);
+        wash.dispose();
+
+        Object prevInterp = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+
+        if (powerUpStage == PowerUpStage.REVEALING) {
+            if (!powerUpReveal.isEmpty()) {
+                int fi = Math.min(powerUpRevealClock / POWERUP_REVEAL_MS,
+                        powerUpReveal.size() - 1);
+                if (fi < 0) {
+                    fi = 0;
+                }
+                BufferedImage img = powerUpReveal.get(fi);
+                int dh = Math.max(1, (int) Math.round(panelH * POWERUP_REVEAL_FRAC));
+                int dw = Math.max(1, (int) Math.round(dh * (powerUpRevealAspect > 0f
+                        ? powerUpRevealAspect : 1f)));
+                g2d.drawImage(img, panelW / 2 - dw / 2, panelH / 2 - dh / 2, dw, dh, null);
+            }
+            if (prevInterp != null) {
+                g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prevInterp);
+            }
+            return;
+        }
+
+        // CHOOSING: title + ONE rainbow, wavy weapon name + Accept/Deny.
+        if (prevInterp != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prevInterp);
+        }
+        int labelCell = 4;
+        String title = "POWER-UP:";
+        int ttw = title.length() * (6 * labelCell) - labelCell;
+        drawPixelText(g2d, title, panelW / 2 - ttw / 2, (int) (panelH * 0.30),
+                labelCell, new java.awt.Color(236, 240, 248), 0, false, 0, 0);
+
+        String weapon = (powerUpChoice >= 0 && powerUpChoice < POWERUP_WEAPONS.length)
+                ? POWERUP_WEAPONS[powerUpChoice] : "";
+        int wCell = 5;
+        int wAdv = 6 * wCell;
+        int wtw = weapon.length() * wAdv - wCell;
+        int wx = panelW / 2 - wtw / 2;
+        int wy = (int) (panelH * 0.40);
+        float seconds = powerUpPromptMillis / 1000f;
+        // Rainbow: draw glyph-by-glyph with a hue cycling along the string and over time.
+        int pen = wx;
+        for (int i = 0; i < weapon.length(); i++) {
+            char ch = weapon.charAt(i);
+            if (ch != ' ') {
+                float hue = ((i * 0.09f + seconds * 0.6f) % 1f + 1f) % 1f;
+                java.awt.Color c = java.awt.Color.getHSBColor(hue, 0.95f, 1f);
+                int dy = (int) Math.round(Math.sin(seconds * 6f + i * 0.6f) * wCell * 1.2f);
+                drawGlyph(g2d, ch, pen, wy + dy, wCell, c);
+            }
+            pen += wAdv;
+        }
+
+        int bw = 170;
+        int bh = 52;
+        int gap = 40;
+        int by = (int) (panelH * 0.62);
+        powerUpAcceptRect = new java.awt.Rectangle(
+                panelW / 2 - gap / 2 - bw, by, bw, bh);
+        powerUpDenyRect = new java.awt.Rectangle(
+                panelW / 2 + gap / 2, by, bw, bh);
+        paintPixelButton(g2d, powerUpAcceptRect, "ACCEPT", 255, true);
+        paintPixelButton(g2d, powerUpDenyRect, "DENY", 255, false);
+    }
+
     /** Update Log sub-view: a scrolling-feel change list with a Back button. */
     private void paintUpdateLog(Graphics2D g2d, int panelW, int panelH) {
         int cell = 4;
@@ -6484,6 +6908,16 @@ class GamePanel extends JPanel implements Runnable {
      */
     public void handlePlayingClick(int mx, int my) {
         java.awt.Point p = new java.awt.Point(mx, my);
+        // Power-Up weapon-choice prompt outranks everything else (the world is frozen
+        // beneath it, so no death/intro clicks are possible while it is up).
+        if (powerUpStage == PowerUpStage.CHOOSING) {
+            if (powerUpAcceptRect.contains(p)) {
+                resolvePowerUpChoice(true);
+            } else if (powerUpDenyRect.contains(p)) {
+                resolvePowerUpChoice(false);
+            }
+            return;
+        }
         // The heart is on-screen and fillable during both the narrator dialogue and the
         // minigame, so clicks count in either phase (matching what paintDeathSequence draws).
         if (deathPhase == DeathPhase.DIALOGUE || deathPhase == DeathPhase.MINIGAME) {
