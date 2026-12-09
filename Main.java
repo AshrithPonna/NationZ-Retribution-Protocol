@@ -1276,12 +1276,39 @@ class Enemy {
 
     private static final double RENDER_SCALE = 4.41;
 
-    /** 0-based inclusive column ranges of each action on zombie.png. */
-    private static final int DEATH_FIRST = 0,  DEATH_LAST = 4;
-    private static final int HIT_FIRST = 5,    HIT_LAST = 10;
-    private static final int IDLE_FIRST = 11,  IDLE_LAST = 15;
-    private static final int ATTACK_FIRST = 16, ATTACK_LAST = 29;
-    private static final int WALK_FIRST = 30,  WALK_LAST = 39;
+    /**
+     * 0-based inclusive column ranges of each action on a single-row 32x32 sheet.
+     * {@link #ZOMBIE_LAYOUT} matches {@code zombie.png}; {@link #WITCH_LAYOUT} matches
+     * {@code WitchAsset.png}, whose hit/stagger sits at columns 7-12 (not 5-10 like the
+     * zombie). The ranges are chosen per instance via {@link #layout} so an {@link Enemy}
+     * built from either sheet slices the correct animation off its sheet.
+     */
+    private static final class Layout {
+        final int deathFirst, deathLast, hitFirst, hitLast, idleFirst, idleLast,
+                  attackFirst, attackLast, walkFirst, walkLast;
+        Layout(int df, int dl, int hf, int hl, int idf, int idl, int af, int al, int wf, int wl) {
+            deathFirst = df; deathLast = dl; hitFirst = hf; hitLast = hl;
+            idleFirst = idf; idleLast = idl; attackFirst = af; attackLast = al;
+            walkFirst = wf; walkLast = wl;
+        }
+    }
+    private static final Layout ZOMBIE_LAYOUT = new Layout(0, 4, 5, 10, 11, 15, 16, 29, 30, 39);
+    private static final Layout WITCH_LAYOUT  = new Layout(0, 6, 7, 12, 13, 20, 21, 31, 32, 39);
+
+    private final Layout layout;
+
+    /**
+     * Builds a witch-layout {@link Enemy} (uses {@link #WITCH_LAYOUT}). {@code Main} is a
+     * separate top-level class, so this public factory is how the witch gets the correct
+     * animation ranges while zombies keep the default {@code zombie.png} layout.
+     */
+    public static Enemy createWitch(SpriteSheet sheet, int worldX, int worldY) {
+        Enemy e = new Enemy(sheet, worldX, worldY, WITCH_LAYOUT);
+        e.witchMode = true;
+        e.speed = 150f;
+        e.health = WITCH_MAX_HEALTH;
+        return e;
+    }
 
     private enum State { IDLE, WALK, ATTACK, HIT, DEATH, RECOIL }
 
@@ -1319,6 +1346,55 @@ class Enemy {
 
     /** Backward shuffle speed during a back-off (map px/s); a bit livelier than the chase. */
     private float backoffSpeed = 130f;
+
+    // ---- Witch ranged/kiting AI ----
+
+    /**
+     * When true this {@link Enemy} runs the witch's ranged kit (kiting + summon + straight
+     * projectile) instead of the zombie's melee chase. Set by {@link #createWitch}. The
+     * normal melee {@link #update} path is replaced by {@link #updateWitchAI}.
+     */
+    public boolean witchMode = false;
+
+    /** Higher health pool so the witch is a mini-boss rather than a one-swift shambler. */
+    public static final int WITCH_MAX_HEALTH = 80;
+
+    /**
+     * Stand-off band the witch tries to hold (map px, centre-to-centre). It retreats when
+     * the player closes inside {@code WITCH_MIN_DIST} and never lets the gap exceed
+     * {@code WITCH_LEASH}, so it always stays reachable. Attacks only launch while the
+     * player is within {@code WITCH_ATTACK_RELEASE}.
+     */
+    private static final float WITCH_MIN_DIST = 250f;
+    private static final float WITCH_LEASH = 520f;
+    private static final float WITCH_ATTACK_RELEASE = 340f;
+
+    /** Retreat / reposition speed (map px/s). Kept under the player's 320 so it stays reachable. */
+    private static final float WITCH_RETREAT_SPEED = 165f;
+
+    /** How long the witch holds still after summoning, before its follow-up projectile. */
+    private static final int WITCH_SUMMON_WAIT_MS = 2000;
+    /** Cooldown after firing a projectile before the witch re-positions and attacks again. */
+    private static final int WITCH_COOLDOWN_MS = 1500;
+    /** Forced back-off the witch takes after every attack (so "it moves back after every attack"). */
+    private static final int WITCH_RETREAT_MS = 550;
+
+    /**
+     * Sub-state machine driving the witch's turn-based ranged sequence. The witch alternates
+     * its two attacks: a zombie summon followed (after a pause) by a projectile, then a longer
+     * cooldown before it summons again.
+     */
+    private enum WitchPhase { ENGAGE, ATTACK_ANIM, RETREAT, WAIT }
+
+    private WitchPhase witchPhase = WitchPhase.ENGAGE;
+    /** True while the next attack to run is the summon; false means the projectile fires next. */
+    private boolean witchNextIsSummon = true;
+    /** Countdown (ms) used by the RETREAT / WAIT phases. */
+    private int witchTimer = 0;
+    /** Latched for one frame when the witch should fade in two zombies (consumed by GamePanel). */
+    private boolean witchSummonLatched = false;
+    /** Latched for one frame when the witch launches its projectile (consumed by GamePanel). */
+    private boolean witchProjectileLatched = false;
 
     /**
      * Latched for one frame when a swing begins so the game loop can test for a
@@ -1421,21 +1497,41 @@ class Enemy {
      * update() each frame so the enemy can steer and clamp itself.
      */
     public Enemy(SpriteSheet sheet, int worldX, int worldY) {
+        this(sheet, worldX, worldY, ZOMBIE_LAYOUT);
+    }
+
+    public Enemy(SpriteSheet sheet, int worldX, int worldY, Layout layout) {
         this.x = worldX;
         this.y = worldY;
+        this.layout = layout;
         this.spriteDrawSize = (int) Math.round(sheet.getCroppedSprite(0, 0).getWidth() * RENDER_SCALE);
 
-        idleRight   = build(sheet, IDLE_FIRST, IDLE_LAST, false, 160, true);
-        walkRight   = build(sheet, WALK_FIRST, WALK_LAST, false, 120, true);
-        attackRight = build(sheet, ATTACK_FIRST, ATTACK_LAST, false, 80, false);
-        hitRight    = build(sheet, HIT_FIRST, HIT_LAST, false, 90, false);
-        deathRight  = build(sheet, DEATH_FIRST, DEATH_LAST, false, 120, false);
+        idleRight   = build(sheet, layout.idleFirst, layout.idleLast, false, 160, true);
+        walkRight   = build(sheet, layout.walkFirst, layout.walkLast, false, 120, true);
+        attackRight = build(sheet, layout.attackFirst, layout.attackLast, false, 80, false);
+        hitRight    = build(sheet, layout.hitFirst, layout.hitLast, false, 90, false);
+        deathRight  = build(sheet, layout.deathFirst, layout.deathLast, false, 120, false);
 
-        idleLeft   = build(sheet, IDLE_FIRST, IDLE_LAST, true, 160, true);
-        walkLeft   = build(sheet, WALK_FIRST, WALK_LAST, true, 120, true);
-        attackLeft = build(sheet, ATTACK_FIRST, ATTACK_LAST, true, 80, false);
-        hitLeft    = build(sheet, HIT_FIRST, HIT_LAST, true, 90, false);
-        deathLeft  = build(sheet, DEATH_FIRST, DEATH_LAST, true, 120, false);
+        idleLeft   = build(sheet, layout.idleFirst, layout.idleLast, true, 160, true);
+        walkLeft   = build(sheet, layout.walkFirst, layout.walkLast, true, 120, true);
+        attackLeft = build(sheet, layout.attackFirst, layout.attackLast, true, 80, false);
+        hitLeft    = build(sheet, layout.hitFirst, layout.hitLast, true, 90, false);
+        deathLeft  = build(sheet, layout.deathFirst, layout.deathLast, true, 120, false);
+    }
+
+    /**
+     * When true the enemy neither chases nor swings: it simply idles in place. Used by
+     * the witch's screech cutscene so it holds still while the camera pushes in; the game
+     * loop clears it once the camera has eased back out to the wide play view.
+     */
+    private volatile boolean frozen = false;
+
+    public void setFrozen(boolean f) {
+        frozen = f;
+    }
+
+    public boolean isFrozen() {
+        return frozen;
     }
 
     private static Animation build(SpriteSheet sheet, int first, int last,
@@ -1672,7 +1768,7 @@ class Enemy {
 
         // Parry knockback: slide the zombie backward, damping quickly (runs in every
         // live state so the push reads even while the stagger animation plays).
-        if (state != State.DEATH && (knockVx != 0f || knockVy != 0f)) {
+        if (state != State.DEATH && !frozen && (knockVx != 0f || knockVy != 0f)) {
             float kdt = deltaMillis / 1000f;
             x += knockVx * kdt;
             y += knockVy * kdt;
@@ -1713,11 +1809,24 @@ class Enemy {
             }
             return;
         }
+        // Frozen (e.g. the witch mid-screech): hold position and just idle. Placed after
+        // the death/hit one-shot handlers above so those animations still resolve cleanly.
+        if (frozen) {
+            state = State.IDLE;
+            (facingLeft ? idleLeft : idleRight).update(deltaMillis);
+            return;
+        }
         // With the human dead, the zombie loses its quarry: stop chasing/swinging and
         // just idle in place. (Death/hit one-shots above are allowed to finish first.)
         if (player != null && player.isDead()) {
             state = State.IDLE;
             (facingLeft ? idleLeft : idleRight).update(deltaMillis);
+            return;
+        }
+        // Witch: ranged/kiting kit replaces the melee chase entirely. Death/hit/frozen
+        // (handled above) still take priority so stagger/parry/cutscene states resolve.
+        if (witchMode) {
+            updateWitchAI(deltaMillis, player);
             return;
         }
         if (state == State.ATTACK) {
@@ -1813,6 +1922,11 @@ class Enemy {
     /** True while the zombie is mid-swing, so the renderer can draw it in front. */
     public boolean isAttacking() {
         return state == State.ATTACK;
+    }
+
+    /** True when this enemy's sprite is mirrored to face left (used to bias the witch's shot). */
+    public boolean isFacingLeft() {
+        return facingLeft;
     }
 
     /**
@@ -1940,6 +2054,156 @@ class Enemy {
             default:     return facingLeft ? idleLeft : idleRight;
         }
     }
+
+    /**
+     * The witch's ranged/kiting turn machine. It alternates two attacks (zombie summon,
+     * then a straight projectile) and retreats after every one, while always keeping the
+     * player within reach (never fleeing past {@code WITCH_LEASH}). The phase flow is:
+     * <pre>
+     * ENGAGE      hold stand-off distance; when in range -> ATTACK_ANIM (summon or shot)
+     * ATTACK_ANIM play the swing; on finish latch the summon/projectile event -> RETREAT
+     * RETREAT     forced back-off (toward the leash edge) -> ENGAGE (shot) or WAIT (summon)
+     * WAIT        stand still ~2s after a summon -> ATTACK_ANIM (the follow-up projectile)
+     * </pre>
+     * Death / hit / frozen are resolved by the caller before this runs, so the witch is
+     * always live here. {@code player} is non-null (the caller idles when they are dead).
+     */
+    private void updateWitchAI(long deltaMillis, Player player) {
+        float dt = deltaMillis / 1000f;
+        // Always glare at the player so attacks and the retreat read as deliberate.
+        facingLeft = player.getX() < x;
+        float dx = player.getX() - x;
+        float dy = player.getY() - y;
+        float dist = (float) Math.sqrt(dx * dx + dy * dy);
+        if (dist < 1e-3f) {
+            dist = 1e-3f;
+        }
+
+        switch (witchPhase) {
+            case ENGAGE: {
+                // Kite to hold a stand-off: back off if the player crowds us, otherwise
+                // stalk toward them until they're inside the attack band. Closing only
+                // to WITCH_ATTACK_RELEASE (never past the crowd line) keeps the witch
+                // reachable for the player while still attacking on its own terms.
+                state = State.WALK;
+                Animation mv = facingLeft ? walkLeft : walkRight;
+                if (dist < WITCH_MIN_DIST) {
+                    x -= (dx / dist) * WITCH_RETREAT_SPEED * dt;
+                    y -= (dy / dist) * WITCH_RETREAT_SPEED * dt;
+                    clampToArena();
+                } else if (dist <= WITCH_ATTACK_RELEASE) {
+                    state = State.IDLE;
+                    mv = facingLeft ? idleLeft : idleRight;
+                    beginWitchAttack();
+                    return;
+                } else {
+                    x += (dx / dist) * WITCH_RETREAT_SPEED * dt;
+                    y += (dy / dist) * WITCH_RETREAT_SPEED * dt;
+                    clampToArena();
+                }
+                mv.update(deltaMillis);
+                return;
+            }
+            case ATTACK_ANIM: {
+                state = State.ATTACK;
+                Animation atk = facingLeft ? attackLeft : attackRight;
+                atk.update(deltaMillis);
+                if (atk.isFinished()) {
+                    // The swing's end is the release moment: fire the latched event.
+                    if (witchNextIsSummon) {
+                        witchSummonLatched = true;
+                    } else {
+                        witchProjectileLatched = true;
+                    }
+                    state = State.RECOIL; // reuse the walk-backward pose for the retreat
+                    witchPhase = WitchPhase.RETREAT;
+                    witchTimer = WITCH_RETREAT_MS;
+                }
+                return;
+            }
+            case RETREAT: {
+                // "Moves back after every attack": step away, but stop at the leash edge.
+                state = State.RECOIL;
+                Animation mv = facingLeft ? walkLeft : walkRight;
+                if (dist <= WITCH_LEASH) {
+                    x -= (dx / dist) * WITCH_RETREAT_SPEED * dt;
+                    y -= (dy / dist) * WITCH_RETREAT_SPEED * dt;
+                    clampToArena();
+                }
+                mv.update(deltaMillis);
+                witchTimer -= (int) deltaMillis;
+                if (witchTimer <= 0) {
+                    if (witchNextIsSummon) {
+                        // Summon resolves, then a held pause before the follow-up shot.
+                        witchNextIsSummon = false;
+                        witchPhase = WitchPhase.WAIT;
+                        witchTimer = WITCH_SUMMON_WAIT_MS;
+                    } else {
+                        witchNextIsSummon = true;
+                        witchPhase = WitchPhase.ENGAGE;
+                    }
+                }
+                return;
+            }
+            case WAIT:
+            default: {
+                // The 2s "doing nothing" beat between summon and the projectile.
+                state = State.IDLE;
+                Animation idle = facingLeft ? idleLeft : idleRight;
+                idle.update(deltaMillis);
+                witchTimer -= (int) deltaMillis;
+                if (witchTimer <= 0) {
+                    beginWitchAttack(); // now witchNextIsSummon == false -> projectile
+                }
+                return;
+            }
+        }
+    }
+
+    /** Starts a one-shot swing for the pending attack (summon if flag set, else projectile). */
+    private void beginWitchAttack() {
+        witchPhase = WitchPhase.ATTACK_ANIM;
+        state = State.ATTACK;
+        Animation atk = facingLeft ? attackLeft : attackRight;
+        atk.reset();
+        atk.update(0L);
+    }
+
+    /** True exactly once on the frame the witch finishes a summon swing (GamePanel fades in 2 zombies). */
+    public boolean consumeWitchSummon() {
+        boolean v = witchSummonLatched;
+        witchSummonLatched = false;
+        return v;
+    }
+
+    /** True exactly once on the frame the witch releases its straight projectile (GamePanel spawns it). */
+    public boolean consumeWitchProjectile() {
+        boolean v = witchProjectileLatched;
+        witchProjectileLatched = false;
+        return v;
+    }
+
+    /**
+     * Applies a fixed amount of damage from a non-melee source (the witch's redirected
+     * projectile). Flashes red, bleeds, staggers, and dies like {@link #takeHit} but with
+     * a caller-chosen damage number instead of {@code MELEE_DAMAGE}.
+     */
+    public void applyDamage(int amount, float sourceX, float sourceY) {
+        if (state == State.DEATH) {
+            return;
+        }
+        health -= amount;
+        flashMillis = FLASH_DURATION;
+        boolean killing = health <= 0;
+        spawnBlood(sourceX, sourceY, killing);
+        if (killing) {
+            health = 0;
+            kill();
+            return;
+        }
+        state = State.HIT;
+        (facingLeft ? hitLeft : hitRight).reset();
+    }
 }
 
 /**
@@ -2040,6 +2304,64 @@ class CoinPickup {
         this.restY = y;
         this.y = y - DROP_HEIGHT; // start a little above and drop in
         this.vy = 0f;
+    }
+}
+
+/**
+ * A single witch projectile: travels in a straight line at a fixed velocity toward the
+ * spot the player was standing when it was fired. The player can dodge by moving; it is
+ * parryable (the guard deflects it back at the witch) but cannot be blocked. Positions
+ * and velocities are in map-image pixel space (like BloodParticle). Once reflected it
+ * homes toward the witch's centre (re-aimed each frame) and, on landing, deals a reduced
+ * chunk of its damage.
+ */
+class WitchProjectile {
+    float x, y;
+    float vx, vy;
+    /** True after the player has parried it: it now flies back toward the witch. */
+    boolean reflected = false;
+    /** Damage it would do to the player (a quarter of their max health). */
+    final int damage;
+    /** Damage it does back to the witch when reflected (75% of {@link #damage}). */
+    final int reflectDamage;
+    /** One-shot animation clock (ms) and frame index for the WitchProjectileAsset strip. */
+    int animClock = 0;
+    int frame = 0;
+
+    WitchProjectile(float x, float y, float vx, float vy, int damage) {
+        this.x = x;
+        this.y = y;
+        this.vx = vx;
+        this.vy = vy;
+        this.damage = damage;
+        this.reflectDamage = Math.max(1, (int) Math.round(damage * 0.75f));
+    }
+}
+
+/**
+ * The SummonZombiesAsset fade-in burst played at the witch when it calls two zombies in.
+ * A short one-shot loop (the asset already encodes the fade) drawn centred on a world
+ * point; it is purely cosmetic and is dropped once its frames run out.
+ */
+class SummonFx {
+    float x, y;
+    int clock = 0;
+    SummonFx(float x, float y) {
+        this.x = x;
+        this.y = y;
+    }
+}
+
+/**
+ * The WitchProjectileImpactAsset burst played where a reflected projectile strikes the
+ * witch. One-shot; removed when its frames complete.
+ */
+class ImpactFx {
+    float x, y;
+    int clock = 0;
+    ImpactFx(float x, float y) {
+        this.x = x;
+        this.y = y;
     }
 }
 
@@ -2413,6 +2735,20 @@ class GamePanel extends JPanel implements Runnable {
     private int introFocus = 0;                     // loop-thread only
 
     /**
+     * Witch screech cinematic. While {@link #witchScreechActive} the camera overrides its
+     * normal targeting to push in on the witch ({@link #witchRef}) for the duration of the
+     * screech line, then eases back out to the wide play view; the witch is frozen
+     * ({@link Enemy#setFrozen}) until that pull-out has settled. {@link #witchPhase}: 0 =
+     * zoom in / hold during the screech, 1 = zoom back out. Loop-thread only except the
+     * fields the camera paints from, which are volatile.
+     */
+    private static final double CAM_WITCH_ZOOM = 2.8;
+    private static final double CAM_WITCH_SETTLE = 1.06; // zoom considered "back out" below this
+    private volatile boolean witchScreechActive = false; // loop-thread writes, paint/camera reads
+    private int witchPhase = 0;                     // loop-thread only
+    private Enemy witchRef;                         // loop-thread only
+
+    /**
      * Post-intro "Wave One" title card. It fires the instant gameplay begins (the same
      * beat the camera zooms back out): a big wavy "Wave One: The Apocalypse" banner
      * holds for {@link #WAVE_BANNER_MS} with a decaying screen shake on the world, then
@@ -2456,6 +2792,42 @@ class GamePanel extends JPanel implements Runnable {
      * spawns. Loaded in the constructor.
      */
     private SpriteSheet witchSheet;
+
+    /**
+     * Witch ranged-kit runtime state (all loop-thread only). {@code witchProjectiles} holds
+     * the live straight projectiles; {@code summonFx} and {@code impactFx} hold the cosmetic
+     * one-shot bursts; {@code extraEnemies} holds zombies the witch has summoned (kept out of
+     * {@code enemySlots} so the horde director never respawns into them). The frame lists are
+     * sliced once from the three sprite sheets in the constructor.
+     */
+    private final java.util.List<WitchProjectile> witchProjectiles = new java.util.ArrayList<>();
+    private final java.util.List<SummonFx> summonFx = new java.util.ArrayList<>();
+    private final java.util.List<ImpactFx> impactFx = new java.util.ArrayList<>();
+    private final java.util.List<Enemy> extraEnemies = new java.util.ArrayList<>();
+
+    private final java.util.List<BufferedImage> witchProjFrames = new java.util.ArrayList<>();
+    private float witchProjAspect = 1f;
+    private final java.util.List<BufferedImage> summonFrames = new java.util.ArrayList<>();
+    private float summonAspect = 1f;
+    private final java.util.List<BufferedImage> impactFrames = new java.util.ArrayList<>();
+    private float impactAspect = 1f;
+
+    /** Frame cadence (ms) for the three witch FX animations. */
+    private static final int WITCH_PROJ_FRAME_MS = 70;
+    private static final int SUMMON_FRAME_MS = 110;
+    private static final int IMPACT_FRAME_MS = 70;
+    /** Draw sizes (map px) and animation lengths (ms) for the FX. */
+    private static final int WITCH_PROJ_DRAW = 64;
+    private static final int SUMMON_DRAW = 240;
+    private static final int IMPACT_DRAW = 150;
+    /** Speed (map px/s) of the straight projectile. Fast enough to threaten, slow enough to dodge. */
+    private static final float WITCH_PROJ_SPEED = 560f;
+    /** Damage the witch projectile deals to the player: a quarter of their max health (25). */
+    private static final int WITCH_PROJ_DAMAGE = Player.MAX_HEALTH / 4;
+    /** Centre-to-centre distance at which a projectile is considered to have hit its target. */
+    private static final float WITCH_PROJ_HIT_RADIUS = 46f;
+    /** How many zombies the witch summons per cast. */
+    private static final int WITCH_SUMMON_COUNT = 2;
 
     /**
      * Lightweight dialogue-driven cutscene state, shared by the Wave One→Two intermission
@@ -2600,6 +2972,7 @@ class GamePanel extends JPanel implements Runnable {
         loadRespawnFrames();
         loadBunnyFrames();
         loadWitchSheet();
+        loadWitchFx();
         player.loadParryFrames(Main.SPRITE_DIR + "/ParryAsset.png", 8, 2);
     }
 
@@ -2613,6 +2986,34 @@ class GamePanel extends JPanel implements Runnable {
             witchSheet = SpriteSheet.load(Main.SPRITE_DIR + "/WitchAsset.png", 32, 32);
         } catch (RuntimeException e) {
             System.err.println("Witch sheet not loaded: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Slices the three witch ranged-kit sprite sheets into frame lists (best-effort, via
+     * {@link #sliceGrid}): the projectile strip (WitchProjectileAsset.png, 544x32 = 8x1),
+     * the summon burst (SummonZombiesAsset.png, 509x184 = 3x2), and the impact burst
+     * (WitchProjectileImpactAsset.png, 528x128 = 8x2). Missing files simply leave the
+     * relevant list empty, in which case that effect is skipped (the gameplay still runs).
+     */
+    private void loadWitchFx() {
+        float[] a = new float[1];
+        sliceGrid(Main.SPRITE_DIR + "/WitchProjectileAsset.png", 8, 1,
+                witchProjFrames, a, "Witch projectile");
+        if (a[0] > 0f) {
+            witchProjAspect = a[0];
+        }
+        a[0] = 0f;
+        sliceGrid(Main.SPRITE_DIR + "/SummonZombiesAsset.png", 3, 2,
+                summonFrames, a, "Summon zombies");
+        if (a[0] > 0f) {
+            summonAspect = a[0];
+        }
+        a[0] = 0f;
+        sliceGrid(Main.SPRITE_DIR + "/WitchProjectileImpactAsset.png", 8, 2,
+                impactFrames, a, "Witch projectile impact");
+        if (a[0] > 0f) {
+            impactAspect = a[0];
         }
     }
 
@@ -2879,10 +3280,30 @@ class GamePanel extends JPanel implements Runnable {
                 targetY = enemySpawns[0][1];
             }
         }
+        // The witch screech takes precedence over the intro targeting: push in (and hold)
+        // on the witch for the duration of the screech line, then ease back out to the
+        // wide play view. The witch itself is frozen until the pull-out has settled.
+        if (witchScreechActive && witchRef != null) {
+            if (witchPhase == 0) {
+                targetZoom = CAM_WITCH_ZOOM;
+                targetX = witchRef.getX();
+                targetY = witchRef.getY();
+            }
+            // witchPhase == 1: leave the wide targets in place so the camera eases out.
+        }
         double k = 1.0 - Math.exp(-CAM_EASE_RATE * (deltaMillis / 1000.0));
         camZoom += (targetZoom - camZoom) * k;
         camX += (targetX - camX) * k;
         camY += (targetY - camY) * k;
+        // End the cinematic once the pull-out has (nearly) reached the wide view; the
+        // witch unfreezes here, i.e. after the zoom-out is visually complete.
+        if (witchScreechActive && witchPhase == 1 && camZoom <= CAM_WITCH_SETTLE) {
+            witchScreechActive = false;
+            if (witchRef != null) {
+                witchRef.setFrozen(false);
+            }
+            witchRef = null;
+        }
     }
 
     /**
@@ -3064,10 +3485,20 @@ class GamePanel extends JPanel implements Runnable {
                             enemySlots[i] = null;
                             respawnTimers[i] = -2; // slot is free; the director may refill it
                             waveKills++;
+                            // Wave One: every kill immediately drops a fresh zombie back in
+                            // at the now-empty point, so the pressure never lets up. (Wave Two
+                            // leaves respawns to the timed director / screech flow, which is
+                            // why this is gated on waveNumber == 1: the witch slot stays clear.)
+                            if (waveNumber == 1 && enemySheet != null) {
+                                enemySlots[i] = new Enemy(enemySheet,
+                                        enemySpawns[i][0], enemySpawns[i][1]);
+                                respawnTimers[i] = -1;
+                            }
                         }
                     }
                     resolveMelee();
                     resolveBlock();
+                    updateWitch(deltaMillis);
                     updateCoins(deltaMillis);
                     updateWaveSpawns(deltaMillis);
                     updateHealthSparkle(deltaMillis);
@@ -3229,23 +3660,32 @@ class GamePanel extends JPanel implements Runnable {
         }
         // A swing can connect with EVERY zombie in front of the player and within
         // range, not just one, so a crowd of respawning zombies all take the hit.
+        // Summoned zombies (extraEnemies) are hit-tested too.
         for (Enemy enemy : enemySlots) {
-            if (enemy == null || enemy.isDead()) {
-                continue;
-            }
-            float dx = enemy.getX() - player.getX();
-            float dy = enemy.getY() - player.getY();
-            float dist = (float) Math.sqrt(dx * dx + dy * dy);
-            if (dist > MELEE_RANGE) {
-                continue;
-            }
-            // Require the zombie to be in front of the player's facing so a swing only
-            // hits what the player is actually pointing at.
-            if (!isInFront(dx, dy, player.getFacing())) {
-                continue;
-            }
-            enemy.takeHit(player.getX(), player.getY());
+            applyMeleeTo(enemy);
         }
+        for (Enemy enemy : extraEnemies) {
+            applyMeleeTo(enemy);
+        }
+    }
+
+    /** Hit-tests one enemy against the player's just-started swing (range + facing cone). */
+    private void applyMeleeTo(Enemy enemy) {
+        if (enemy == null || enemy.isDead()) {
+            return;
+        }
+        float dx = enemy.getX() - player.getX();
+        float dy = enemy.getY() - player.getY();
+        float dist = (float) Math.sqrt(dx * dx + dy * dy);
+        if (dist > MELEE_RANGE) {
+            return;
+        }
+        // Require the zombie to be in front of the player's facing so a swing only
+        // hits what the player is actually pointing at.
+        if (!isInFront(dx, dy, player.getFacing())) {
+            return;
+        }
+        enemy.takeHit(player.getX(), player.getY());
     }
 
     /**
@@ -3268,44 +3708,305 @@ class GamePanel extends JPanel implements Runnable {
         if (player == null) {
             return;
         }
-        // Resolve every zombie whose swing lands this frame. Consume each strike latch
-        // so exactly one outcome fires per swing, then apply parry/block/hit.
+        // Resolve every zombie whose swing lands this frame (slot zombies + summons).
         for (Enemy enemy : enemySlots) {
-            if (enemy == null) {
+            applyBlockStrike(enemy);
+        }
+        for (Enemy enemy : extraEnemies) {
+            applyBlockStrike(enemy);
+        }
+    }
+
+    /**
+     * Resolves one enemy's landed melee strike against the player: parry / block / hit.
+     * The strike latch is consumed every call so exactly one outcome fires per swing.
+     */
+    private void applyBlockStrike(Enemy enemy) {
+        if (enemy == null) {
+            return;
+        }
+        // Consume the strike latch every frame; only act on the landing frame.
+        if (!enemy.consumeStrike()) {
+            return;
+        }
+        if (player.isDead() || enemy.isDead()) {
+            return;
+        }
+        float dx = enemy.getX() - player.getX();
+        float dy = enemy.getY() - player.getY();
+        float dist = (float) Math.sqrt(dx * dx + dy * dy);
+        if (dist > MELEE_RANGE) {
+            return; // too far; the swing just whiffs
+        }
+        // Impact roughly midway, biased toward the player's guard.
+        float impactX = player.getX() + dx * 0.6f;
+        float impactY = player.getY() + dy * 0.6f;
+        if (player.isBlocking() && player.isInParryWindow()) {
+            // Perfectly-timed parry: flashy star + stagger the zombie (no damage),
+            // shoving it backward away from the player. Once the star finishes, a
+            // health sparkle rides the survivor and heals them a small amount.
+            player.triggerParryFx(impactX, impactY);
+            enemy.parryStagger(player.getX(), player.getY());
+            healthSparklePendingMillis = PARRY_FX_DURATION;
+        } else if (player.isBlocking()) {
+            // Normal block: deflect with a silver ring, push the zombie back.
+            player.triggerBlockFx(impactX, impactY);
+            enemy.blockedBackoff();
+        } else {
+            // Unblocked hit in range: the zombie bites for ZOMBIE_DAMAGE.
+            player.takeDamage(ZOMBIE_DAMAGE);
+        }
+    }
+
+    // ===================== Witch ranged kit (GamePanel side) =====================
+
+    /**
+     * Per-frame driver for everything witch-related, called from {@link #run} while
+     * controls are enabled. It (1) consumes the witch's summon/projectile latches and
+     * spawns the corresponding effect, (2) advances the summoned zombies' AI and prunes
+     * the finished ones, (3) flies and resolves the straight projectiles, and (4) ticks
+     * the cosmetic burst animations.
+     */
+    private void updateWitch(long deltaMillis) {
+        // 1. Pick up any attack events the witch fired this frame.
+        for (int i = 0; i < enemySlots.length; i++) {
+            Enemy e = enemySlots[i];
+            if (e == null || !e.witchMode) {
                 continue;
             }
-            // Consume the strike latch every frame; only act on the landing frame.
-            if (!enemy.consumeStrike()) {
-                continue;
+            if (e.consumeWitchSummon()) {
+                summonZombies(e);
             }
-            if (player.isDead() || enemy.isDead()) {
-                continue;
-            }
-            float dx = enemy.getX() - player.getX();
-            float dy = enemy.getY() - player.getY();
-            float dist = (float) Math.sqrt(dx * dx + dy * dy);
-            if (dist > MELEE_RANGE) {
-                continue; // too far; the swing just whiffs
-            }
-            // Impact roughly midway, biased toward the player's guard.
-            float impactX = player.getX() + dx * 0.6f;
-            float impactY = player.getY() + dy * 0.6f;
-            if (player.isBlocking() && player.isInParryWindow()) {
-                // Perfectly-timed parry: flashy star + stagger the zombie (no damage),
-                // shoving it backward away from the player. Once the star finishes, a
-                // health sparkle rides the survivor and heals them a small amount.
-                player.triggerParryFx(impactX, impactY);
-                enemy.parryStagger(player.getX(), player.getY());
-                healthSparklePendingMillis = PARRY_FX_DURATION;
-            } else if (player.isBlocking()) {
-                // Normal block: deflect with a silver ring, push the zombie back.
-                player.triggerBlockFx(impactX, impactY);
-                enemy.blockedBackoff();
-            } else {
-                // Unblocked hit in range: the zombie bites for ZOMBIE_DAMAGE.
-                player.takeDamage(ZOMBIE_DAMAGE);
+            if (e.consumeWitchProjectile()) {
+                fireWitchProjectile(e);
             }
         }
+        updateWitchProjectiles(deltaMillis);
+        updateExtraEnemies(deltaMillis);
+        updateWitchFx(deltaMillis);
+    }
+
+    /**
+     * Fades in {@link #WITCH_SUMMON_COUNT} zombies around the witch (queued into
+     * {@link #extraEnemies} so the horde director's fixed {@code enemySlots} stay clear),
+     * and plays the SummonZombiesAsset burst at the witch.
+     */
+    private void summonZombies(Enemy witch) {
+        summonFx.add(new SummonFx(witch.getX(), witch.getY()));
+        if (enemySheet == null) {
+            return;
+        }
+        for (int k = 0; k < WITCH_SUMMON_COUNT; k++) {
+            // Fan the spawns slightly behind/beside the witch so they don't stack perfectly.
+            float ang = (float) Math.PI + (k == 0 ? -0.7f : 0.7f);
+            float sxp = witch.getX() + (float) Math.cos(ang) * 60f;
+            float syp = witch.getY() + (float) Math.sin(ang) * 60f;
+            Enemy z = new Enemy(enemySheet, Math.round(sxp), Math.round(syp));
+            extraEnemies.add(z);
+        }
+    }
+
+    /**
+     * Spawns a straight projectile from the witch aimed at the player's current position.
+     * The direction is locked at launch (the witch "remembers where the player was"), so
+     * the player can step out of the line to dodge it.
+     */
+    private void fireWitchProjectile(Enemy witch) {
+        if (witchProjFrames.isEmpty() || player == null) {
+            return;
+        }
+        float dx = player.getX() - witch.getX();
+        float dy = player.getY() - witch.getY();
+        float len = (float) Math.sqrt(dx * dx + dy * dy);
+        if (len < 1e-3f) {
+            dx = witch.isFacingLeft() ? -1f : 1f;
+            dy = 0f;
+            len = 1f;
+        }
+        float vx = (dx / len) * WITCH_PROJ_SPEED;
+        float vy = (dy / len) * WITCH_PROJ_SPEED;
+        witchProjectiles.add(new WitchProjectile(witch.getX(), witch.getY(), vx, vy, WITCH_PROJ_DAMAGE));
+    }
+
+    /**
+     * Moves every live projectile in a straight line and resolves the outcomes:
+     * <ul>
+     *   <li>A reflected bolt homes on the witch and, on contact, deals its reduced
+     *       damage and plays the impact burst.</li>
+     *   <li>An inbound bolt is parried (only inside the tight parry window — blocking
+     *       does <b>not</b> stop it) by reversing it back at the witch, otherwise it
+     *       bites the player for a quarter of their health.</li>
+     * </ul>
+     * Bolts that leave the play area are discarded.
+     */
+    private void updateWitchProjectiles(long deltaMillis) {
+        if (witchProjectiles.isEmpty()) {
+            return;
+        }
+        float dt = deltaMillis / 1000f;
+        java.util.Iterator<WitchProjectile> it = witchProjectiles.iterator();
+        while (it.hasNext()) {
+            WitchProjectile p = it.next();
+            p.animClock += (int) deltaMillis;
+            if (!witchProjFrames.isEmpty()) {
+                p.frame = (p.animClock / WITCH_PROJ_FRAME_MS) % witchProjFrames.size();
+            }
+
+            if (p.reflected && witchRef != null && !witchRef.isDead()) {
+                // Re-aim the deflected bolt at the witch so the parry usually lands.
+                float rdx = witchRef.getX() - p.x;
+                float rdy = witchRef.getY() - p.y;
+                float rl = (float) Math.sqrt(rdx * rdx + rdy * rdy);
+                if (rl > 1e-3f) {
+                    p.vx = (rdx / rl) * WITCH_PROJ_SPEED;
+                    p.vy = (rdy / rl) * WITCH_PROJ_SPEED;
+                }
+            }
+
+            p.x += p.vx * dt;
+            p.y += p.vy * dt;
+
+            if (p.reflected) {
+                if (witchRef != null && !witchRef.isDead()) {
+                    if (dist(p.x, p.y, witchRef.getX(), witchRef.getY()) <= WITCH_PROJ_HIT_RADIUS) {
+                        witchRef.applyDamage(p.reflectDamage, p.x, p.y);
+                        impactFx.add(new ImpactFx(witchRef.getX(), witchRef.getY()));
+                        it.remove();
+                        continue;
+                    }
+                } else {
+                    it.remove(); // witch gone before the bolt landed
+                    continue;
+                }
+            } else if (player != null && !player.isDead()) {
+                if (dist(p.x, p.y, player.getX(), player.getY()) <= WITCH_PROJ_HIT_RADIUS) {
+                    if (player.isBlocking() && player.isInParryWindow()) {
+                        // Perfect parry: deflect the bolt back at the witch. Blocking alone
+                        // (the else branch below) does NOT save the player from this attack.
+                        player.triggerParryFx(p.x, p.y);
+                        p.reflected = true;
+                        healthSparklePendingMillis = PARRY_FX_DURATION;
+                    } else {
+                        player.takeDamage(p.damage);
+                        it.remove();
+                        continue;
+                    }
+                }
+            }
+
+            // Cull bolts that have flown well outside the map.
+            if (mapImage != null) {
+                int m = 80;
+                if (p.x < -m || p.y < -m || p.x > mapImage.getWidth() + m
+                        || p.y > mapImage.getHeight() + m) {
+                    it.remove();
+                }
+            }
+        }
+    }
+
+    /** Advances the witch's summoned zombies (normal melee AI) and prunes vanished ones. */
+    private void updateExtraEnemies(long deltaMillis) {
+        java.util.Iterator<Enemy> it = extraEnemies.iterator();
+        while (it.hasNext()) {
+            Enemy e = it.next();
+            e.update(deltaMillis, player,
+                    mapImage != null ? mapImage.getWidth() : 0,
+                    mapImage != null ? mapImage.getHeight() : 0);
+            if (e.isGone()) {
+                coins.add(new CoinPickup(e.getX(), e.getY()));
+                it.remove();
+            }
+        }
+    }
+
+    /** Advances the cosmetic summon/impact bursts and drops finished ones. */
+    private void updateWitchFx(long deltaMillis) {
+        java.util.Iterator<SummonFx> si = summonFx.iterator();
+        while (si.hasNext()) {
+            SummonFx f = si.next();
+            f.clock += (int) deltaMillis;
+            int dur = Math.max(1, summonFrames.size()) * SUMMON_FRAME_MS;
+            if (f.clock >= dur) {
+                si.remove();
+            }
+        }
+        java.util.Iterator<ImpactFx> ii = impactFx.iterator();
+        while (ii.hasNext()) {
+            ImpactFx f = ii.next();
+            f.clock += (int) deltaMillis;
+            int dur = Math.max(1, impactFrames.size()) * IMPACT_FRAME_MS;
+            if (f.clock >= dur) {
+                ii.remove();
+            }
+        }
+    }
+
+    /** Draws the live witch projectiles, rotated to their direction of travel. */
+    private void drawWitchProjectiles(Graphics2D g2d) {
+        if (witchProjectiles.isEmpty() || witchProjFrames.isEmpty()) {
+            return;
+        }
+        Object prevInterp = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        BufferedImage img = null;
+        for (WitchProjectile p : witchProjectiles) {
+            img = witchProjFrames.get(Math.min(p.frame, witchProjFrames.size() - 1));
+            double drawW = WITCH_PROJ_DRAW * witchProjAspect * scale;
+            double drawH = WITCH_PROJ_DRAW * scale;
+            double px = offsetX + p.x * scale;
+            double py = offsetY + p.y * scale;
+            double ang = Math.atan2(p.vy, p.vx);
+            java.awt.geom.AffineTransform old = g2d.getTransform();
+            g2d.translate(px, py);
+            g2d.rotate(ang);
+            g2d.drawImage(img, (int) Math.round(-drawW / 2), (int) Math.round(-drawH / 2),
+                    (int) Math.round(drawW), (int) Math.round(drawH), null);
+            g2d.setTransform(old);
+        }
+        if (prevInterp != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prevInterp);
+        }
+    }
+
+    /** Draws the summon + impact bursts (world-space, centred on their stored points). */
+    private void drawWitchFx(Graphics2D g2d) {
+        if (summonFx.isEmpty() && impactFx.isEmpty()) {
+            return;
+        }
+        Object prevInterp = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        for (SummonFx f : summonFx) {
+            blitFx(g2d, summonFrames, summonAspect, SUMMON_DRAW, SUMMON_FRAME_MS,
+                    f.x, f.y, f.clock);
+        }
+        for (ImpactFx f : impactFx) {
+            blitFx(g2d, impactFrames, impactAspect, IMPACT_DRAW, IMPACT_FRAME_MS,
+                    f.x, f.y, f.clock);
+        }
+        if (prevInterp != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prevInterp);
+        }
+    }
+
+    /** One-shot blit of a frame-list animation, clamped to its last frame, centred on (x, y). */
+    private void blitFx(Graphics2D g2d, java.util.List<BufferedImage> frames, float aspect,
+            int drawSizeMapPx, int frameMs, float x, float y, int clockMillis) {
+        if (frames.isEmpty()) {
+            return;
+        }
+        int fi = clockMillis / frameMs;
+        if (fi >= frames.size()) {
+            fi = frames.size() - 1;
+        }
+        BufferedImage img = frames.get(fi);
+        int drawW = Math.max(1, (int) Math.round(drawSizeMapPx * aspect * scale));
+        int drawH = Math.max(1, (int) Math.round(drawSizeMapPx * scale));
+        int sx = offsetX + (int) Math.round(x * scale) - drawW / 2;
+        int sy = offsetY + (int) Math.round(y * scale) - drawH / 2;
+        g2d.drawImage(img, sx, sy, drawW, drawH, null);
     }
 
     /** True when the offset (dx, dy) from player to target lies within a ~180° cone. */
@@ -3448,10 +4149,22 @@ class GamePanel extends JPanel implements Runnable {
                 enemy.draw(g2d, scale, offsetX, offsetY);
             }
         }
+        for (Enemy enemy : extraEnemies) {
+            if (enemy != null && !enemy.isAttacking()) {
+                enemy.draw(g2d, scale, offsetX, offsetY);
+            }
+        }
+        // Summon burst fades in behind the survivor so the zombies emerge from it.
+        drawWitchFx(g2d);
         if (player != null) {
             player.draw(g2d, scale, offsetX, offsetY);
         }
         for (Enemy enemy : enemySlots) {
+            if (enemy != null && enemy.isAttacking()) {
+                enemy.draw(g2d, scale, offsetX, offsetY);
+            }
+        }
+        for (Enemy enemy : extraEnemies) {
             if (enemy != null && enemy.isAttacking()) {
                 enemy.draw(g2d, scale, offsetX, offsetY);
             }
@@ -3462,12 +4175,21 @@ class GamePanel extends JPanel implements Runnable {
                 enemy.drawBlood(g2d, scale, offsetX, offsetY);
             }
         }
+        for (Enemy enemy : extraEnemies) {
+            if (enemy != null) {
+                enemy.drawBlood(g2d, scale, offsetX, offsetY);
+            }
+        }
+        // Witch projectiles fly over the sprites; impact burst sits on top of them.
+        drawWitchProjectiles(g2d);
         // Reflective block FX draws on top so the deflection flash reads as a highlight.
         if (player != null) {
             player.drawBlockFx(g2d, scale, offsetX, offsetY);
         }
         // Post-parry health sparkle rides the survivor (world-space, so it follows them).
         paintHealthSparkle(g2d);
+        // Heavenly halo floats above the survivor's head after the heart minigame is done.
+        paintHalo(g2d);
         // Reanimation burst plays over the survivor as they come back to life.
         paintRespawnFx(g2d);
         // Speech bubble floats above the survivor's head while they talk.
@@ -3764,6 +4486,12 @@ class GamePanel extends JPanel implements Runnable {
         if (enemySheet == null || scriptedDialogue) {
             return;
         }
+        // Wave Two is the witch's stage: the timed horde director is OFF. The only zombies
+        // that appear are the pair the witch summons via its attack (handled elsewhere), so
+        // the field must not keep auto-refilling with spawned zombies after Wave One ends.
+        if (waveNumber >= 2) {
+            return;
+        }
         // Gate: the timed horde only begins once BOTH opening zombies are cleared.
         if (!waveDirectorArmed) {
             if (waveKills < WAVE_INTRO_PAIR_KILLS) {
@@ -3869,6 +4597,36 @@ class GamePanel extends JPanel implements Runnable {
     }
 
     /**
+     * Draws the looping heavenly halo (the {@code HealthAsset} ring) floating just above
+     * the survivor's crown while {@link #haloActive}. Ignited the instant the heart
+     * minigame is completed and held for {@link #HALO_LINGER_MS} after control returns.
+     * The ring is scaled to the survivor's sprite and positioned so its centre sits a
+     * little above the top of the head (so the halo reads as hovering over, not on, them).
+     */
+    private void paintHalo(Graphics2D g2d) {
+        if (!haloActive || player == null || healthSparkleFrames.isEmpty()) {
+            return;
+        }
+        int frame = (int) ((haloMillis / HEALTH_SPARKLE_FRAME_MS) % healthSparkleFrames.size());
+        int base = Math.max(1, (int) Math.round(player.getSpriteSize() * scale));
+        int h = Math.max(1, Math.round(base * HALO_COVER));
+        int w = Math.max(1, Math.round(h * healthSparkleAspect));
+        int pcx = offsetX + (int) Math.round(player.getX() * scale);
+        int headTop = offsetY + (int) Math.round(player.getY() * scale) - base / 2;
+        int px = pcx - w / 2;
+        // Lift the ring so its lower edge clears the crown of the head.
+        int py = headTop - (int) Math.round(h * HALO_HEAD_GAP);
+        Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        BufferedImage img = healthSparkleFrames.get(frame);
+        g2d.drawImage(img, px, py, w, h, null);
+        if (prev != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
+        }
+    }
+
+    /**
      * Advances the speech-bubble and respawn-burst overlay clocks. The communication
      * bubble loops whenever the survivor is the active dialogue speaker; the respawn
      * burst counts down its one-shot playback. Both tick every frame (even during the
@@ -3885,6 +4643,20 @@ class GamePanel extends JPanel implements Runnable {
             communicationClockMillis += (int) deltaMillis;
         }
         communicationWasActive = talking;
+
+        // Heavenly halo: ignited the instant the heart minigame completes (see
+        // updateDeathSequence) and rides the survivor through the revive. Once control
+        // returns (deathPhase -> NONE) it holds for HALO_LINGER_MS, then switches off.
+        if (haloActive) {
+            haloMillis += (int) deltaMillis;
+            if (haloLingerMillis > 0) {
+                haloLingerMillis -= (int) deltaMillis;
+                if (haloLingerMillis <= 0) {
+                    haloLingerMillis = 0;
+                    haloActive = false;
+                }
+            }
+        }
 
         // Respawn burst: once the welcome-back dialogue has faded, hold for a second, then
         // play the (now longer) heavenly reanimation burst.
@@ -4219,6 +4991,10 @@ class GamePanel extends JPanel implements Runnable {
         respawnQueued = false;
         respawnPendingMillis = 0;
         respawnMillis = 0;
+        // Clear the halo too: it re-ignites only when this death's heart minigame completes.
+        haloActive = false;
+        haloMillis = 0;
+        haloLingerMillis = 0;
         dialogueScript = DEATH_LINES;
         dialogueIndex = 0;
         dialogueLineMillis = 0;
@@ -4264,6 +5040,12 @@ class GamePanel extends JPanel implements Runnable {
                     deathPhase = DeathPhase.RETURN;
                     deathPhaseMillis = 0;
                     dialogueActive = false;
+                    // Heart minigame complete: ignite the heavenly halo above the head now.
+                    if (!healthSparkleFrames.isEmpty()) {
+                        haloActive = true;
+                        haloMillis = 0;
+                        haloLingerMillis = 0;
+                    }
                 }
                 break;
             case RETURN:
@@ -4295,6 +5077,10 @@ class GamePanel extends JPanel implements Runnable {
                     deathPhase = DeathPhase.NONE;
                     controlsEnabled = true;
                     input.setLocked(false);
+                    // Control returned to the survivor: keep the halo for HALO_LINGER_MS more.
+                    if (haloActive && haloLingerMillis <= 0) {
+                        haloLingerMillis = HALO_LINGER_MS;
+                    }
                 }
                 break;
             default:
@@ -4414,12 +5200,39 @@ class GamePanel extends JPanel implements Runnable {
             return;
         }
         int idx = Math.min(WITCH_SPAWN_INDEX, enemySlots.length - 1);
-        if (enemySlots[idx] == null) {
-            enemySlots[idx] = new Enemy(witchSheet, enemySpawns[idx][0], enemySpawns[idx][1]);
-            respawnTimers[idx] = -1;
-        }
+        // Force the witch into its slot unconditionally. Wave One's finale calls kill() on
+        // every zombie, but their death/vanish animations may still be playing (or the slot
+        // could be holding a dying corpse), so a null-check here would skip the spawn and
+        // leave nothing for the screech camera to focus on. Overwriting drops any lingering
+        // wave-1 zombie (it is already dying) and guarantees a real witch for the zoom.
+        enemySlots[idx] = Enemy.createWitch(witchSheet, enemySpawns[idx][0], enemySpawns[idx][1]);
+        respawnTimers[idx] = -1;
         witchSpawned = true;
-        startScriptedDialogue(WITCH_SCREECH_LINES, null);
+        startWitchScreech(enemySlots[idx]);
+    }
+
+    /**
+     * Begins the witch screech cinematic: freeze the witch so it holds still, drive the
+     * camera to push in on it, and play the one-line screech. When the line finishes the
+     * camera eases back out; the witch unfreezes only after that pull-out has settled.
+     */
+    private void startWitchScreech(Enemy witch) {
+        witchRef = witch;
+        if (witch != null) {
+            witch.setFrozen(true);
+        }
+        witchPhase = 0;                 // zoom in / hold during the screech
+        witchScreechActive = true;
+        startScriptedDialogue(WITCH_SCREECH_LINES, this::endWitchScreechZoom);
+    }
+
+    /**
+     * The screech line finished: switch the camera to easing back out to the wide view.
+     * The witch stays frozen until {@link #updateCamera} reports the pull-out settled,
+     * then unfreezes (this is what makes "after zooming out, the witch moves" happen).
+     */
+    private void endWitchScreechZoom() {
+        witchPhase = 1;                 // zoom back out; witch unfreezes once settled
     }
 
     /**
