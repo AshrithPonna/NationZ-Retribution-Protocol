@@ -505,6 +505,25 @@ class Player {
      */
     private final Map<Direction, Animation> blockAnimations = new EnumMap<>(Direction.class);
 
+    /**
+     * Power-up weapon "top" overrides. When an accepted power-up buff is active, the
+     * survivor's upper body is swapped to a fixed weapon-holding column of the SAME top
+     * sheet, layered over the normal walking/idle LEGS so movement + directionality are
+     * unchanged. Keyed by the chosen top-sheet column (9 / 12 / 13), then by facing.
+     */
+    private final Map<Integer, Map<Direction, Animation>> weaponWalkAnimations =
+            new java.util.LinkedHashMap<>();
+    private final Map<Integer, Map<Direction, Animation>> weaponIdleAnimations =
+            new java.util.LinkedHashMap<>();
+    /** Columns that have weapon-top variants, in priority order. */
+    private static final int[] WEAPON_TOP_COLS = {9, 12, 13};
+    /** Current weapon-top column, or -1 when the survivor is using their normal top. */
+    private volatile int weaponTopCol = -1;
+    /** True while the buff "time's almost up" body flicker is running (movement allowed). */
+    private volatile boolean buffFlicker = false;
+    /** Running clock (ms) used only to drive the buff end-of-duration flicker cadence. */
+    private long buffFlickerClock = 0;
+
     /** Column index of the block/guard frame on the top sheet (after the two attack cols). */
     private static final int BLOCK_TOP_COL = 4;
 
@@ -696,7 +715,39 @@ class Player {
                     composite(standingLegs, topSheet.getCroppedSprite(1, row)),
             };
             hurtAnimations.put(dir, new Animation(hurt, 90, false));
+
+            // Weapon-top power-up variants: for each weapon column, reuse the SAME walking
+            // legs frames but swap the top for that column. Idle holds only the first leg
+            // frame. This keeps movement/directionality identical to the normal sprite.
+            for (int wcol : WEAPON_TOP_COLS) {
+                BufferedImage wTop = topSheet.getCroppedSprite(wcol, row);
+                BufferedImage[] wWalk = new BufferedImage[bottom.length];
+                for (int i = 0; i < bottom.length; i++) {
+                    wWalk[i] = composite(
+                            legsSheet.getCroppedSprite(bottom[i][1], bottom[i][0]), wTop);
+                }
+                weaponWalkAnimations
+                        .computeIfAbsent(wcol, k -> new EnumMap<>(Direction.class))
+                        .put(dir, new Animation(wWalk, 120));
+                weaponIdleAnimations
+                        .computeIfAbsent(wcol, k -> new EnumMap<>(Direction.class))
+                        .put(dir, new Animation(new BufferedImage[] { wWalk[0] }, 120));
+            }
         }
+    }
+
+    /**
+     * Sets the active power-up weapon top ({@link #WEAPON_TOP_COLS}) for the buff duration,
+     * or {@code -1} to revert to the survivor's normal upper body. Movement, facing and the
+     * leg animation are untouched; only the composited top layer changes.
+     */
+    public void setWeaponTop(int col) {
+        this.weaponTopCol = (weaponWalkAnimations.containsKey(col)) ? col : -1;
+    }
+
+    /** Enables/disables the buff "time's almost up" body flicker (player can still move). */
+    public void setBuffFlicker(boolean on) {
+        this.buffFlicker = on;
     }
 
     /** Builds {row, col} tiles for columns 1..5 (column 0 is the unused death frame). */
@@ -807,6 +858,17 @@ class Player {
 
         Animation anim = moving ? walkAnimations.get(facing) : idleAnimations.get(facing);
         anim.update(deltaMillis);
+        // Keep the active weapon-top animation advancing in lockstep with the base one
+        // (same facing, same delta, same frame count) so the two never drift apart.
+        if (weaponTopCol >= 0) {
+            Map<Direction, Animation> wmap =
+                    moving ? weaponWalkAnimations.get(weaponTopCol)
+                            : weaponIdleAnimations.get(weaponTopCol);
+            Animation wan = (wmap != null) ? wmap.get(facing) : null;
+            if (wan != null) {
+                wan.update(deltaMillis);
+            }
+        }
     }
 
     /** Chooses the dominant facing from the movement vector (8-dir input -> 4-dir art). */
@@ -832,6 +894,16 @@ class Player {
             frame = hurtAnimations.get(facing).currentFrame();
         } else if (blocking) {
             frame = blockAnimations.get(facing).currentFrame();
+        } else if (weaponTopCol >= 0) {
+            // Active power-up buff: same legs/facing/timing, but the weapon-top variant of
+            // the walk or idle animation (kept in lockstep with the base one).
+            Map<Direction, Animation> wmap =
+                    moving ? weaponWalkAnimations.get(weaponTopCol)
+                            : weaponIdleAnimations.get(weaponTopCol);
+            Animation wan = (wmap != null) ? wmap.get(facing) : null;
+            frame = (wan != null)
+                    ? wan.currentFrame()
+                    : (moving ? walkAnimations.get(facing) : idleAnimations.get(facing)).currentFrame();
         } else {
             frame = (moving ? walkAnimations.get(facing) : idleAnimations.get(facing)).currentFrame();
         }
@@ -846,6 +918,15 @@ class Player {
         if (flickerMillis > 0) {
             // ~10 Hz on/off pulse while flickering (on death collapse or revive).
             boolean visible = (flickerClock / 100L) % 2 == 0;
+            if (!visible) {
+                return;
+            }
+        }
+        // Buff end-of-duration flicker: pulse the alive survivor's sprite (movement is
+        // untouched) to signal the buff is expiring.
+        if (buffFlicker) {
+            buffFlickerClock += 16;
+            boolean visible = (buffFlickerClock / 120L) % 2 == 0;
             if (!visible) {
                 return;
             }
@@ -1224,6 +1305,10 @@ class Player {
         parryMillis = 0;
         sparks.clear();
         facing = Direction.DOWN;
+        // Drop any power-up weapon top / buff flicker so a fresh run shows the normal sprite.
+        weaponTopCol = -1;
+        buffFlicker = false;
+        buffFlickerClock = 0;
     }
 
     /** True (once) if a hit just landed this frame; consumed by the game loop. */
@@ -2665,6 +2750,30 @@ class GamePanel extends JPanel implements Runnable {
     private volatile java.awt.Rectangle powerUpAcceptRect = new java.awt.Rectangle();
     private volatile java.awt.Rectangle powerUpDenyRect = new java.awt.Rectangle();
 
+    /** The looping BuffAsset.gif frames shown beside the survivor while the buff is active. */
+    private final java.util.List<BufferedImage> buffFrames = new java.util.ArrayList<>();
+    /** Aspect ratio (w/h) of one BuffAsset tile. */
+    private float buffAspect = 40f / 48f;
+    /** True while the accepted power-up buff timer is running. */
+    private volatile boolean buffActive = false;
+    /** Set when the player accepts; consumed to start the buff once control returns. */
+    private boolean buffGranted = false;
+    /**
+     * Top-sheet column of the ACCEPTED weapon's upper body (mapped from {@link #powerUpChoice}
+     * at resolve time, since the choice index is cleared just before the buff starts).
+     * {@code 0} means none. SMG=9, Sniper=12, Missile=13.
+     */
+    private int buffWeaponCol = 0;
+    /** ms left on the buff (counts down from {@link #POWERUP_BUFF_MS}). */
+    private volatile int buffRemainingMs = 0;
+    /** ms clock driving the buff frame loop + its fade-in. */
+    private volatile int buffClockMs = 0;
+    private static final int POWERUP_BUFF_MS = 10000;
+    private static final int POWERUP_BUFF_FADE_MS = 500;
+    private static final int BUFF_FRAME_MS = 90;
+    private static final int BUFF_ICON_DRAW = 30;   // screen px of the hourglass buff icon
+    private static final int BUFF_DRAW = 52;        // screen px height of the beside-head gif
+
     /** Draw size (map px) of the 16x16 source coin tiles. */
     private static final int COIN_DRAW_SIZE = 56;
     /** Centre-to-centre distance within which a coin starts homing on the player. */
@@ -3211,6 +3320,13 @@ class GamePanel extends JPanel implements Runnable {
                 powerUpReveal, a, "PowerUp reveal");
         if (a[0] > 0f) {
             powerUpRevealAspect = a[0];
+        }
+        // BuffAsset.png (320x96 = 8x2 grid of 40x48 tiles) is the looping buff gif shown
+        // beside the survivor's head for the duration of the accepted power-up timer.
+        float[] b = new float[1];
+        sliceGrid(Main.SPRITE_DIR + "/BuffAsset.png", 8, 2, buffFrames, b, "Buff");
+        if (b[0] > 0f) {
+            buffAspect = b[0];
         }
     }
 
@@ -3846,6 +3962,28 @@ class GamePanel extends JPanel implements Runnable {
         float px = player != null ? player.getX() : 0f;
         float py = player != null ? player.getY() : 0f;
 
+        // The accepted-power-up buff runs independently of the choice flow (it persists while
+        // the world is unfrozen), so tick it on every frame here.
+        if (buffActive) {
+            buffClockMs += dt;
+            buffRemainingMs -= dt;
+            // Last two seconds (the 8s mark of the 10s buff): flicker the survivor (they can
+            // still move) to signal the buff is about to end.
+            if (buffRemainingMs <= 2000 && player != null) {
+                player.setBuffFlicker(true);
+            }
+            if (buffRemainingMs <= 0) {
+                buffRemainingMs = 0;
+                buffActive = false;
+                // Revert to the survivor's normal upper body + clear the flicker.
+                if (player != null) {
+                    player.setWeaponTop(0);
+                    player.setBuffFlicker(false);
+                }
+                buffWeaponCol = 0;
+            }
+        }
+
         // Always animate every idle power-up on the ground (and let a fresh one trigger the
         // collect only when no flow is already running).
         if (powerUpStage == PowerUpStage.NONE) {
@@ -3901,6 +4039,8 @@ class GamePanel extends JPanel implements Runnable {
             // The prompt waits for an Accept/Deny click (handled in handlePlayingClick).
         } else if (powerUpStage == PowerUpStage.OUTRO) {
             powerUpRevealClock += dt;
+            // Drive the wash + prompt fade-out in the painter (it ramps on this clock).
+            powerUpPromptMillis += deltaMillis;
             int split = Math.min(POWERUP_REVEAL_SPLIT, powerUpReveal.size());
             int restFrames = Math.max(1, powerUpReveal.size() - split);
             if (powerUpRevealClock >= restFrames * POWERUP_REVEAL_MS) {
@@ -3916,6 +4056,19 @@ class GamePanel extends JPanel implements Runnable {
                 powerUpChoice = -1;
                 controlsEnabled = true;
                 input.setLocked(false);
+                // If the player ACCEPTED the power-up, start its 10s buff now that control is
+                // back (so the timer/head-gif begin exactly when the survivor can move again).
+                if (buffGranted) {
+                    buffGranted = false;
+                    buffActive = true;
+                    buffRemainingMs = POWERUP_BUFF_MS;
+                    buffClockMs = 0;
+                    // Swap the survivor's upper body to the chosen weapon's top (movement and
+                    // directionality are unchanged). Reverted at expiry in the buff tick above.
+                    if (player != null && buffWeaponCol != 0) {
+                        player.setWeaponTop(buffWeaponCol);
+                    }
+                }
             }
         }
     }
@@ -3946,6 +4099,14 @@ class GamePanel extends JPanel implements Runnable {
         if (powerUpStage != PowerUpStage.CHOOSING) {
             return;
         }
+        // Remember the decision: an Accept grants the timed buff once control returns.
+        buffGranted = accept;
+        // Map the chosen weapon to its top-sheet column (powerUpChoice is cleared a moment
+        // later, before the buff actually starts, so capture it now):
+        //   0 = Missile Launcher -> 13,  1 = Sniper -> 12,  2 = Submachine Gun -> 9.
+        buffWeaponCol = (powerUpChoice == 0) ? 13
+                : (powerUpChoice == 1) ? 12
+                : (powerUpChoice == 2) ? 9 : 0;
         // Restart the reveal clock for the outro so it begins at the split frame.
         powerUpRevealClock = 0;
         powerUpPromptMillis = 0; // drives the prompt fade-out in the painter
@@ -4607,6 +4768,8 @@ class GamePanel extends JPanel implements Runnable {
         paintRespawnFx(g2d);
         // Speech bubble floats above the survivor's head while they talk.
         paintCommunicationBubble(g2d);
+        // Accepted-power-up buff gif rides beside the survivor's head for the buff duration.
+        paintBuffFx(g2d);
         // Coin pickups lie on the floor: drawn over the scene, under the FX/HUD.
         drawCoins(g2d);
         // Power-ups (idle on the ground + the one flying into the player) sit with coins.
@@ -5042,6 +5205,46 @@ class GamePanel extends JPanel implements Runnable {
     }
 
     /**
+     * Floats the looping BuffAsset gif literally side-by-side with the survivor's head
+     * (world-space, so it tracks them as they move) for the whole duration of the accepted
+     * power-up buff. Anchored to the head's vertical centre and placed just off its right edge
+     * with a tiny gap so it never overlaps the head. Fades in over {@link #POWERUP_BUFF_FADE_MS}.
+     */
+    private void paintBuffFx(Graphics2D g2d) {
+        if (!buffActive || player == null || buffFrames.isEmpty()) {
+            return;
+        }
+        int frame = (int) ((buffClockMs / (long) BUFF_FRAME_MS) % buffFrames.size());
+        int base = Math.max(1, (int) Math.round(player.getSpriteSize() * scale));
+        int h = Math.max(1, (int) Math.round(base * 0.30));
+        int w = Math.max(1, Math.round(h * (buffAspect > 0f ? buffAspect : 1f)));
+        int gap = Math.max(2, (int) Math.round(base * 0.03));
+        int pcx = offsetX + (int) Math.round(player.getX() * scale);
+        int pcy = offsetY + (int) Math.round(player.getY() * scale);
+        // The head occupies the top of the sprite; align the gif to its vertical centre and
+        // place it right at the head's edge so it reads as literally beside the head.
+        int headCenterY = pcy - Math.round(base * 0.30f);
+        int headHalf = Math.round(base * 0.20f);
+        int px = pcx + headHalf + gap;
+        int py = headCenterY - h / 2;
+        Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        BufferedImage img = buffFrames.get(frame);
+        float fade = clamp01(buffClockMs / (float) POWERUP_BUFF_FADE_MS);
+        if (fade >= 0.999f) {
+            g2d.drawImage(img, px, py, w, h, null);
+        } else {
+            java.awt.image.RescaleOp op = new java.awt.image.RescaleOp(
+                    new float[] { 1f, 1f, 1f, fade }, new float[] { 0f, 0f, 0f, 0f }, null);
+            g2d.drawImage(op.filter(img, null), px, py, w, h, null);
+        }
+        if (prev != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
+        }
+    }
+
+    /**
      * Advances the speech-bubble and respawn-burst overlay clocks. The communication
      * bubble loops whenever the survivor is the active dialogue speaker; the respawn
      * burst counts down its one-shot playback. Both tick every frame (even during the
@@ -5218,6 +5421,31 @@ class GamePanel extends JPanel implements Runnable {
         }
         drawPixelDigits(g2d, count, numX, coinCenterY - (5 * HUD_DIGIT_CELL) / 2,
                 new java.awt.Color(255, 226, 120)); // gold, matches the coin
+
+        // Buff timer row, UNDER the coin UI (top-right): the first TimeAsset tile (an
+        // hourglass) as an icon plus the seconds counting down from 10 to 0. Fades in when
+        // the accepted power-up buff starts and is shown for the buff's whole duration.
+        if (buffActive) {
+            float bfade = clamp01(buffClockMs / (float) POWERUP_BUFF_FADE_MS);
+            java.awt.Composite prevComp = g2d.getComposite();
+            g2d.setComposite(java.awt.AlphaComposite.getInstance(
+                    java.awt.AlphaComposite.SRC_OVER, bfade));
+            int buffRowTop = coinRowTop + HUD_ICON_SIZE + HUD_ICON_GAP;
+            int buffCenterY = buffRowTop + BUFF_ICON_DRAW / 2;
+            final int bSecs = (buffRemainingMs + 999) / 1000; // ceil 10..1
+            final String bCount = Integer.toString(bSecs);
+            final int bNumW = bCount.length() * (3 * HUD_DIGIT_CELL)
+                    + Math.max(0, bCount.length() - 1) * HUD_DIGIT_CELL;
+            int bNumX = barRightX - bNumW;
+            int bIconX = bNumX - HUD_ICON_GAP - BUFF_ICON_DRAW;
+            if (!hourglassFrames.isEmpty()) {
+                g2d.drawImage(hourglassFrames.get(0), bIconX, buffRowTop,
+                        BUFF_ICON_DRAW, BUFF_ICON_DRAW, null);
+            }
+            drawPixelDigits(g2d, bCount, bNumX, buffCenterY - (5 * HUD_DIGIT_CELL) / 2,
+                    new java.awt.Color(120, 220, 255)); // cyan, reads as a buff
+            g2d.setComposite(prevComp);
+        }
 
         if (prevInterp != null) {
             g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prevInterp);
@@ -5719,6 +5947,10 @@ class GamePanel extends JPanel implements Runnable {
         activePowerUp = null;
         powerUpStage = PowerUpStage.NONE;
         powerUpChoice = -1;
+        buffActive = false;
+        buffGranted = false;
+        buffRemainingMs = 0;
+        buffClockMs = 0;
     }
 
     /**
@@ -5748,6 +5980,10 @@ class GamePanel extends JPanel implements Runnable {
         activePowerUp = null;
         powerUpStage = PowerUpStage.NONE;
         powerUpChoice = -1;
+        buffActive = false;
+        buffGranted = false;
+        buffRemainingMs = 0;
+        buffClockMs = 0;
         // Reset the death→reanimate flow.
         deathPhase = DeathPhase.NONE;
         deathPhaseMillis = 0;
@@ -6654,6 +6890,16 @@ class GamePanel extends JPanel implements Runnable {
      */
     private void paintPixelButton(Graphics2D g2d, java.awt.Rectangle r, String label,
                                   int alpha, boolean primary) {
+        paintPixelButton(g2d, r, label, alpha, primary, primary ? 4 : 3);
+    }
+
+    /**
+     * As {@link #paintPixelButton(Graphics2D, java.awt.Rectangle, String, int, boolean)} but
+     * with an explicit pixel-font cell so callers can make two buttons use the SAME label
+     * size (e.g. the power-up Accept/Deny prompt, where Deny would otherwise render smaller).
+     */
+    private void paintPixelButton(Graphics2D g2d, java.awt.Rectangle r, String label,
+                                  int alpha, boolean primary, int cell) {
         if (alpha <= 0) {
             return;
         }
@@ -6705,8 +6951,7 @@ class GamePanel extends JPanel implements Runnable {
         g2d.fillRect(ix, iy + ih - U, iw, U);
         g2d.fillRect(ix + iw - U, iy, U, ih);
 
-        // Pixel-font label, centred.
-        int cell = primary ? 4 : 3;
+        // Pixel-font label, centred (cell size is supplied by the caller overload).
         int charAdv = 6 * cell;
         int tw = label.length() * charAdv - cell;
         int tx = x + (w - tw) / 2;
@@ -6732,76 +6977,127 @@ class GamePanel extends JPanel implements Runnable {
             powerUpDenyRect = new java.awt.Rectangle();
             return;
         }
-        // Dim the frozen world behind the overlay so the choice reads clearly.
-        Graphics2D wash = (Graphics2D) g2d.create();
-        wash.setColor(new java.awt.Color(0, 0, 0, 150));
-        wash.fillRect(0, 0, panelW, panelH);
-        wash.dispose();
-
-        Object prevInterp = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
-        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
-                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
-
-        if (powerUpStage == PowerUpStage.REVEALING) {
-            if (!powerUpReveal.isEmpty()) {
-                int fi = Math.min(powerUpRevealClock / POWERUP_REVEAL_MS,
-                        powerUpReveal.size() - 1);
-                if (fi < 0) {
-                    fi = 0;
-                }
-                BufferedImage img = powerUpReveal.get(fi);
-                int dh = Math.max(1, (int) Math.round(panelH * POWERUP_REVEAL_FRAC));
-                int dw = Math.max(1, (int) Math.round(dh * (powerUpRevealAspect > 0f
-                        ? powerUpRevealAspect : 1f)));
-                g2d.drawImage(img, panelW / 2 - dw / 2, panelH / 2 - dh / 2, dw, dh, null);
+        // How far each layer is through its fade, by stage. The reveal animation and the
+        // gray wash fade IN together; after a click the wash + prompt fade OUT while the
+        // rest of the animation keeps playing.
+        int split = Math.min(POWERUP_REVEAL_SPLIT, Math.max(1, powerUpReveal.size()));
+        int lastFrame = Math.max(0, powerUpReveal.size() - 1);
+        int washAlpha;
+        int animFrame;
+        float animFactor;   // 0..1 fade of the centered animation
+        int promptAlpha;    // 0..255 fade of the title + weapon name + buttons
+        switch (powerUpStage) {
+            case REVEALING: {
+                int bg = fadeAlpha(powerUpRevealClock, POWERUP_BG_FADE_MS);
+                washAlpha = bg * 150 / 255;
+                animFactor = bg / 255f;
+                animFrame = Math.min(powerUpRevealClock / POWERUP_REVEAL_MS, split - 1);
+                promptAlpha = 0;
+                break;
             }
+            case CHOOSING: {
+                washAlpha = 150;
+                animFactor = 1f;
+                animFrame = split - 1; // hold the last pre-prompt frame in place
+                promptAlpha = fadeAlpha(powerUpPromptMillis, POWERUP_PROMPT_FADE_MS);
+                break;
+            }
+            case OUTRO: {
+                int out = fadeAlpha(powerUpPromptMillis, POWERUP_PROMPT_FADE_MS);
+                washAlpha = 150 - (150 * out / 255);
+                animFactor = 1f;
+                animFrame = Math.min(split + powerUpRevealClock / POWERUP_REVEAL_MS, lastFrame);
+                promptAlpha = 255 - out;
+                break;
+            }
+            default: { // WAITING: hold on the last frame and FADE it out (no hard cut)
+                washAlpha = 0;
+                animFrame = lastFrame;
+                // powerUpRevealClock runs 0..POWERUP_RESUME_HOLD_MS here; ramp alpha down.
+                animFactor = 1f - clamp01(powerUpRevealClock / (float) POWERUP_RESUME_HOLD_MS);
+                promptAlpha = 0;
+            }
+        }
+        if (animFrame < 0) {
+            animFrame = 0;
+        }
+
+        // Gray wash behind everything (fades in with the animation, out on a click).
+        if (washAlpha > 0) {
+            Graphics2D wash = (Graphics2D) g2d.create();
+            wash.setColor(new java.awt.Color(0, 0, 0, washAlpha));
+            wash.fillRect(0, 0, panelW, panelH);
+            wash.dispose();
+        }
+
+        // Centered reveal animation: stays fixed at its position (upper-centre) so the
+        // prompt can sit below it. Fades in alongside the wash.
+        if (animFactor > 0f && !powerUpReveal.isEmpty()) {
+            Object prevInterp = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                    RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+            BufferedImage img = powerUpReveal.get(Math.min(animFrame, lastFrame));
+            int dh = Math.max(1, (int) Math.round(panelH * POWERUP_REVEAL_FRAC));
+            int dw = Math.max(1, (int) Math.round(dh * (powerUpRevealAspect > 0f
+                    ? powerUpRevealAspect : 1f)));
+            int ax = panelW / 2 - dw / 2;
+            int ay = (int) (panelH * 0.34) - dh / 2;
+            java.awt.Composite prevComp = g2d.getComposite();
+            g2d.setComposite(java.awt.AlphaComposite.getInstance(
+                    java.awt.AlphaComposite.SRC_OVER, animFactor));
+            g2d.drawImage(img, ax, ay, dw, dh, null);
+            g2d.setComposite(prevComp);
             if (prevInterp != null) {
                 g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prevInterp);
             }
-            return;
         }
 
-        // CHOOSING: title + ONE rainbow, wavy weapon name + Accept/Deny.
-        if (prevInterp != null) {
-            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prevInterp);
-        }
-        int labelCell = 4;
-        String title = "POWER-UP:";
-        int ttw = title.length() * (6 * labelCell) - labelCell;
-        drawPixelText(g2d, title, panelW / 2 - ttw / 2, (int) (panelH * 0.30),
-                labelCell, new java.awt.Color(236, 240, 248), 0, false, 0, 0);
+        // Title + ONE rainbow weapon name (one line) + Accept/Deny, below the animation.
+        if (promptAlpha > 0) {
+            int labelCell = 4;
+            String title = "POWER-UP:";
+            int ttw = title.length() * (6 * labelCell) - labelCell;
+            drawPixelText(g2d, title, panelW / 2 - ttw / 2, (int) (panelH * 0.52),
+                    labelCell,
+                    new java.awt.Color(236, 240, 248, promptAlpha), 0, false, 0, 0);
 
-        String weapon = (powerUpChoice >= 0 && powerUpChoice < POWERUP_WEAPONS.length)
-                ? POWERUP_WEAPONS[powerUpChoice] : "";
-        int wCell = 5;
-        int wAdv = 6 * wCell;
-        int wtw = weapon.length() * wAdv - wCell;
-        int wx = panelW / 2 - wtw / 2;
-        int wy = (int) (panelH * 0.40);
-        float seconds = powerUpPromptMillis / 1000f;
-        // Rainbow: draw glyph-by-glyph with a hue cycling along the string and over time.
-        int pen = wx;
-        for (int i = 0; i < weapon.length(); i++) {
-            char ch = weapon.charAt(i);
-            if (ch != ' ') {
-                float hue = ((i * 0.09f + seconds * 0.6f) % 1f + 1f) % 1f;
-                java.awt.Color c = java.awt.Color.getHSBColor(hue, 0.95f, 1f);
-                int dy = (int) Math.round(Math.sin(seconds * 6f + i * 0.6f) * wCell * 1.2f);
-                drawGlyph(g2d, ch, pen, wy + dy, wCell, c);
+            String weapon = (powerUpChoice >= 0 && powerUpChoice < POWERUP_WEAPONS.length)
+                    ? POWERUP_WEAPONS[powerUpChoice] : "";
+            int wCell = 5;
+            int wAdv = 6 * wCell;
+            int wtw = weapon.length() * wAdv - wCell;
+            int wx = panelW / 2 - wtw / 2;
+            int wy = (int) (panelH * 0.59);
+            float seconds = powerUpPromptMillis / 1000f;
+            // Rainbow: draw glyph-by-glyph with a hue cycling along the string and over time.
+            int pen = wx;
+            for (int i = 0; i < weapon.length(); i++) {
+                char ch = weapon.charAt(i);
+                if (ch != ' ') {
+                    float hue = ((i * 0.09f + seconds * 0.6f) % 1f + 1f) % 1f;
+                    java.awt.Color c = java.awt.Color.getHSBColor(hue, 0.95f, 1f);
+                    c = new java.awt.Color(c.getRed(), c.getGreen(), c.getBlue(), promptAlpha);
+                    int dy = (int) Math.round(Math.sin(seconds * 6f + i * 0.6f) * wCell * 1.2f);
+                    drawGlyph(g2d, ch, pen, wy + dy, wCell, c);
+                }
+                pen += wAdv;
             }
-            pen += wAdv;
-        }
 
-        int bw = 170;
-        int bh = 52;
-        int gap = 40;
-        int by = (int) (panelH * 0.62);
-        powerUpAcceptRect = new java.awt.Rectangle(
-                panelW / 2 - gap / 2 - bw, by, bw, bh);
-        powerUpDenyRect = new java.awt.Rectangle(
-                panelW / 2 + gap / 2, by, bw, bh);
-        paintPixelButton(g2d, powerUpAcceptRect, "ACCEPT", 255, true);
-        paintPixelButton(g2d, powerUpDenyRect, "DENY", 255, false);
+            int bw = 170;
+            int bh = 52;
+            int gap = 40;
+            int by = (int) (panelH * 0.68);
+            powerUpAcceptRect = new java.awt.Rectangle(
+                    panelW / 2 - gap / 2 - bw, by, bw, bh);
+            powerUpDenyRect = new java.awt.Rectangle(
+                    panelW / 2 + gap / 2, by, bw, bh);
+            int btnCell = 4; // same label size for both buttons
+            paintPixelButton(g2d, powerUpAcceptRect, "ACCEPT", promptAlpha, true, btnCell);
+            paintPixelButton(g2d, powerUpDenyRect, "DENY", promptAlpha, false, btnCell);
+        } else {
+            powerUpAcceptRect = new java.awt.Rectangle();
+            powerUpDenyRect = new java.awt.Rectangle();
+        }
     }
 
     /** Update Log sub-view: a scrolling-feel change list with a Back button. */
