@@ -334,6 +334,16 @@ class KeyInput implements KeyListener {
         return a;
     }
 
+    /**
+     * True while the fire key (E) is physically held and control is unlocked. Used by the
+     * weapon system to spray the submachine for as long as E is down (and to repeat
+     * single-shot weapons at their cooldown while held). Distinct from {@link #consumeAttack()}
+     * (the melee one-shot trigger).
+     */
+    public boolean isAttackDown() {
+        return isDown(KeyEvent.VK_E);
+    }
+
     public void clear() {
         pressed.clear();
     }
@@ -1682,6 +1692,19 @@ class Enemy {
         return BODY_RADIUS;
     }
 
+    /**
+     * On-sheet draw size (map px, unscaled) of this enemy's sprite; the power-up target
+     * reticle (TargetAsset) uses it to size itself relative to whoever it is locked to.
+     */
+    public int getSpriteDrawSize() {
+        return spriteDrawSize;
+    }
+
+    /** True once the corpse has fully vanished from the field (no longer targetable). */
+    public boolean gone() {
+        return gone;
+    }
+
     /** Centre-to-centre distance (map px) from this zombie to the given player. */
     private float distanceTo(Player other) {
         float ddx = other.getX() - x;
@@ -2528,6 +2551,64 @@ class ImpactFx {
 }
 
 /**
+ * Per-weapon art + tuning for the accepted power-up weapons (sniper / submachine / missile).
+ * Holds the loaded shot-strip and impact-grid frames plus fire-rate, damage and projectile
+ * behaviour. A single shared instance per weapon type lives on the panel; {@link #fireMs}
+ * gates the rate (no reload). Populated once at boot in {@code loadWeaponFx}.
+ */
+class WeaponDef {
+    /** Single-row shot strip (tracer/rocket) played flying toward the target. */
+    final java.util.List<BufferedImage> projFrames = new java.util.ArrayList<>();
+    /** 8x2 impact burst played where the shot lands. */
+    final java.util.List<BufferedImage> impactFrames = new java.util.ArrayList<>();
+    float projAspect = 1f;
+    float impactAspect = 1f;
+    /** ms between shots (the only fire-rate gate). */
+    int fireMs = 500;
+    int damage = 1;
+    /** Ignite the target outright (sniper) regardless of its hp bar. */
+    boolean instakill = false;
+    /** Detonate an area burst (missile). */
+    boolean splash = false;
+    float splashRadius = 0f;
+    /** Travel speed of the shot in map px / second. */
+    float projSpeed = 600f;
+    int projDraw = 48;
+    int projFrameMs = 60;
+    int impactDraw = 100;
+    int impactFrameMs = 55;
+}
+
+/** A single accepted-weapon shot in flight, homing on {@code target} until it connects. */
+class WeaponShot {
+    float x, y;
+    float vx, vy;
+    Enemy target;
+    WeaponDef def;
+    int clock = 0;
+    int frame = 0;
+    WeaponShot(float x, float y, float vx, float vy, Enemy target) {
+        this.x = x;
+        this.y = y;
+        this.vx = vx;
+        this.vy = vy;
+        this.target = target;
+    }
+}
+
+/** A one-shot weapon FX burst (currently used for impacts) drawn centred on a world point. */
+class WeaponFx {
+    final WeaponDef def;
+    float x, y;
+    int clock = 0;
+    WeaponFx(WeaponDef def, float x, float y) {
+        this.def = def;
+        this.x = x;
+        this.y = y;
+    }
+}
+
+/**
  * 2D game panel that renders a top-down map (e.g. the survivor safehouse) and a
  * keyboard-driven player over it for NationZ: Retribution Protocol.
  *
@@ -2773,6 +2854,79 @@ class GamePanel extends JPanel implements Runnable {
     private static final int BUFF_FRAME_MS = 90;
     private static final int BUFF_ICON_DRAW = 30;   // screen px of the hourglass buff icon
     private static final int BUFF_DRAW = 52;        // screen px height of the beside-head gif
+
+    // ---- Target reticle (TargetAsset) shown for the duration of an accepted power-up -----
+    /** TargetAsset.png loop frames (4 tiles, 1 row). Frames 1-4 play on lock and on travel. */
+    private final java.util.List<BufferedImage> targetFrames = new java.util.ArrayList<>();
+    /** Aspect ratio (w/h) of one TargetAsset tile. */
+    private float targetAspect = 1f;
+    /** ms per reticle frame (TargetAsset frames 1-4). */
+    private static final int TARGET_FRAME_MS = 110;
+    /** ms the reticle takes to glide from its old spot to a newly clicked enemy. */
+    private static final int TARGET_TRAVEL_MS = 320;
+    /**
+     * Reticle draw size, as a fraction of the targeted enemy's sprite size. Sized to cover the
+     * head/face (not the whole body) so the mark reads as sitting directly on the face.
+     */
+    private static final float TARGET_DRAW_FRAC = 0.62f;
+    /**
+     * How far above an enemy's centre (fraction of its sprite size) the face sits. The zombie
+     * sprite is drawn centred on its body, with the head/face occupying roughly the top 30%,
+     * so the reticle anchors there to cover the face (not float above the head).
+     */
+    private static final float TARGET_HEAD_LIFT_FRAC = 0.29f;
+    /** Continuously running clock that drives the 1-2-3-4 reticle loop (never freezes). */
+    private int targetAnimClock = 0;
+    /** Extra half-width (map px) added to an enemy body radius when hit-testing a click. */
+    private static final float TARGET_CLICK_PAD = 16f;
+    /** World-space centre of the reticle (eased toward the live target while traveling). */
+    private float targetCurX = 0f;
+    private float targetCurY = 0f;
+    /** World-space spot the reticle started its current glide from. */
+    private float targetFromX = 0f;
+    private float targetFromY = 0f;
+    /** ms clock since the current (re)lock began; drives the eased glide + 1-4 frame play. */
+    private int targetTravelClock = 0;
+    /** The enemy the reticle is currently locked to (null = none). Loop-thread only. */
+    private Enemy targetRef = null;
+    /** True while the reticle should be shown for the active buff. Cleared with the buff. */
+    private volatile boolean targetActive = false;
+    /** Pending re-target request from a click (EDT writes, loop thread consumes). */
+    private volatile boolean targetClickPending = false;
+    /** Map-space click position captured on the EDT for {@link #targetClickPending}. */
+    private volatile float targetClickX = 0f;
+    private volatile float targetClickY = 0f;
+    /** ms clock of how long the reticle has been active this buff (for its fade-in). */
+    private int targetOnClock = 0;
+    /** ms left on the reticle fade-out once the buff has ended (counts down to hide). */
+    private int targetFadeMs = 0;
+    /** True while the reticle is doing its end-of-buff fade-out. */
+    private boolean targetFading = false;
+    /** ms the reticle takes to fade out when the buff expires. */
+    private static final int TARGET_FADE_MS = 500;
+    /** True until the reticle's first (on-accept) lock onto an enemy has been placed. */
+    private boolean targetPlaced = false;
+
+    // ---- Accepted-weapon firing (E key) — sniper / submachine / missile -------------------
+    /**
+     * Per-weapon art + behaviour. The accepted buff grants one of three weapon defs (chosen by
+     * {@link #buffWeaponCol}); pressing E fires it at the reticle's current target. No reloading
+     * — a per-weapon cooldown gate ({@code fireMs}) is the only restriction. {@code null} until
+     * loaded.
+     */
+    private final WeaponDef sniperDef = new WeaponDef();
+    private final WeaponDef smgDef = new WeaponDef();
+    private final WeaponDef missileDef = new WeaponDef();
+    /** The def the survivor is currently wielding (loop-thread only; null = bare hands). */
+    private WeaponDef currentWeapon = null;
+    /** ms since the last shot; a shot fires once this reaches the weapon's fireMs. */
+    private int weaponFireClock = 0;
+    /** Live shots in flight toward their targets (loop-thread only). */
+    private final java.util.List<WeaponShot> weaponShots = new java.util.ArrayList<>();
+    /** One-shot muzzle/attack bursts at the survivor (loop-thread only). */
+    private final java.util.List<WeaponFx> weaponMuzzles = new java.util.ArrayList<>();
+    /** One-shot impact bursts on the field (loop-thread only). */
+    private final java.util.List<WeaponFx> weaponImpacts = new java.util.ArrayList<>();
 
     /** Draw size (map px) of the 16x16 source coin tiles. */
     private static final int COIN_DRAW_SIZE = 56;
@@ -3328,6 +3482,380 @@ class GamePanel extends JPanel implements Runnable {
         if (b[0] > 0f) {
             buffAspect = b[0];
         }
+        // TargetAsset.png (384x96 = 4x1 grid of 96x96 tiles) is the reticle that locks onto an
+        // enemy when a power-up is accepted and re-locks + glides when the player clicks a new
+        // enemy. Its 4 frames (1-4) play on lock and on each travel.
+        float[] t = new float[1];
+        sliceGrid(Main.SPRITE_DIR + "/TargetAsset.png", 4, 1, targetFrames, t, "Target");
+        if (t[0] > 0f) {
+            targetAspect = t[0];
+        }
+        loadWeaponFx();
+    }
+
+    /**
+     * Loads the shot (attack) + impact art for each accepted weapon into its {@link WeaponDef}.
+     * The attack PNG is a single-row strip (the tracer/rocket that flies at the target, drawn
+     * rotated toward it); the impact PNG is an 8x2 burst played where the shot lands.
+     *
+     * <ul>
+     *   <li>Sniper — SniperAttackAsset (4x1) / SniperImpactAsset (8x2): 3s/shot, instakill,
+     *       fast pinpoint round.</li>
+     *   <li>Submachine — SubmachineAttackAsset (7x1) / SubmachineImpactAsset (8x2): sprays,
+     *       2 hp per bullet.</li>
+     *   <li>Missile — MissileAttackAsset (6x1) / MissileAttackImpactAsset (8x2): 5s/shot,
+     *       20 hp + splash to every enemy in the blast radius.</li>
+     * </ul>
+     */
+    private void loadWeaponFx() {
+        sniperDef.fireMs = 3000;
+        sniperDef.damage = 9999; // instakill — overwhelms any enemy's health bar (incl. witch)
+        sniperDef.instakill = true;
+        sniperDef.projSpeed = 1150f;
+        sniperDef.projDraw = 96;
+        sniperDef.projFrameMs = 60;
+        sniperDef.impactDraw = 110;
+        sniperDef.impactFrameMs = 55;
+        sliceGrid(Main.SPRITE_DIR + "/SniperAttackAsset.png", 4, 1,
+                sniperDef.projFrames, new float[] { 0f }, "Sniper shot");
+        sniperDef.projAspect = aspectOf(sniperDef.projFrames);
+        sliceGrid(Main.SPRITE_DIR + "/SniperImpactAsset.png", 8, 2,
+                sniperDef.impactFrames, new float[] { 0f }, "Sniper impact");
+        sniperDef.impactAspect = aspectOf(sniperDef.impactFrames);
+
+        smgDef.fireMs = 90; // spray
+        smgDef.damage = 2;
+        smgDef.projSpeed = 950f;
+        smgDef.projDraw = 40;
+        smgDef.projFrameMs = 30;
+        smgDef.impactDraw = 54;
+        smgDef.impactFrameMs = 40;
+        sliceGrid(Main.SPRITE_DIR + "/SubmachineAttackAsset.png", 7, 1,
+                smgDef.projFrames, new float[] { 0f }, "Submachine shot");
+        smgDef.projAspect = aspectOf(smgDef.projFrames);
+        sliceGrid(Main.SPRITE_DIR + "/SubmachineImpactAsset.png", 8, 2,
+                smgDef.impactFrames, new float[] { 0f }, "Submachine impact");
+        smgDef.impactAspect = aspectOf(smgDef.impactFrames);
+
+        missileDef.fireMs = 5000;
+        missileDef.damage = 20;
+        missileDef.splash = true;
+        missileDef.splashRadius = 180f;
+        missileDef.projSpeed = 620f;
+        missileDef.projDraw = 80;
+        missileDef.projFrameMs = 55;
+        missileDef.impactDraw = 170;
+        missileDef.impactFrameMs = 55;
+        sliceGrid(Main.SPRITE_DIR + "/MissileAttackAsset.png", 6, 1,
+                missileDef.projFrames, new float[] { 0f }, "Missile shot");
+        missileDef.projAspect = aspectOf(missileDef.projFrames);
+        sliceGrid(Main.SPRITE_DIR + "/MissileAttackImpactAsset.png", 8, 2,
+                missileDef.impactFrames, new float[] { 0f }, "Missile impact");
+        missileDef.impactAspect = aspectOf(missileDef.impactFrames);
+    }
+
+    /** Aspect ratio (w/h) of one frame in a sliced strip, or 1 when empty. */
+    private static float aspectOf(java.util.List<BufferedImage> frames) {
+        if (frames.isEmpty()) {
+            return 1f;
+        }
+        BufferedImage f = frames.get(0);
+        return f.getHeight() > 0 ? f.getWidth() / (float) f.getHeight() : 1f;
+    }
+
+    /**
+     * Maps a wielding buff column to its {@link WeaponDef} (12 sniper, 9 submachine,
+     * 13 missile). Returns null for the unarmed column.
+     */
+    private WeaponDef weaponForColumn(int col) {
+        if (col == 12) {
+            return sniperDef;
+        }
+        if (col == 9) {
+            return smgDef;
+        }
+        if (col == 13) {
+            return missileDef;
+        }
+        return null;
+    }
+
+    /**
+     * Called every world tick while control is live: if E is held/pressed and the wielding
+     * weapon's cooldown has elapsed, fire a shot at the current reticle target. There is no
+     * reload — only the per-weapon {@code fireMs} cooldown gates the rate.
+     */
+    private void updateWeaponFiring(long deltaMillis) {
+        weaponFireClock += (int) deltaMillis;
+        if (currentWeapon == null || currentWeapon.projFrames.isEmpty()) {
+            return;
+        }
+        if (!input.isAttackDown()) {
+            return;
+        }
+        if (weaponFireClock < currentWeapon.fireMs) {
+            return;
+        }
+        weaponFireClock = 0;
+        fireWeapon();
+    }
+
+    /** Fires one shot of the wielding weapon toward the reticle's current target. */
+    private void fireWeapon() {
+        WeaponDef def = currentWeapon;
+        if (def == null || player == null) {
+            return;
+        }
+        float px = player.getX();
+        float py = player.getY();
+        // Aim at the reticle's live target when present; otherwise fire along the survivor's
+        // facing so a stray E (with no marked enemy) still shoots sensibly ahead of them.
+        float tx = targetRef != null ? targetRef.getX() : px + facingDX() * 400f;
+        float ty = targetRef != null ? targetRef.getY() : py + facingDY() * 400f;
+        float dx = tx - px;
+        float dy = ty - py;
+        float len = (float) Math.sqrt(dx * dx + dy * dy);
+        if (len < 1e-3f) {
+            dx = 1f;
+            dy = 0f;
+            len = 1f;
+        }
+        float vx = (dx / len) * def.projSpeed;
+        float vy = (dy / len) * def.projSpeed;
+        WeaponShot shot = new WeaponShot(px, py, vx, vy, targetRef);
+        shot.def = def;
+        weaponShots.add(shot);
+    }
+
+    /**
+     * Advances every live shot toward its (moving) target and resolves hits: on contact with
+     * the target — or when the shot overruns it — it deals damage (splash for missiles), plays
+     * the impact burst, and is removed. Shots that leave the arena are discarded.
+     */
+    private void updateWeaponShots(long deltaMillis) {
+        if (weaponShots.isEmpty()) {
+            return;
+        }
+        float dt = deltaMillis / 1000f;
+        java.util.Iterator<WeaponShot> it = weaponShots.iterator();
+        while (it.hasNext()) {
+            WeaponShot s = it.next();
+            WeaponDef def = s.def;
+            s.clock += (int) deltaMillis;
+            if (!def.projFrames.isEmpty()) {
+                s.frame = (s.clock / def.projFrameMs) % def.projFrames.size();
+            }
+            // Home on a still-live target so fast/long shots connect (re-aim each tick).
+            Enemy tgt = s.target;
+            if (tgt != null && !tgt.isDead() && !tgt.gone()) {
+                float dx = tgt.getX() - s.x;
+                float dy = tgt.getY() - s.y;
+                float dl = (float) Math.sqrt(dx * dx + dy * dy);
+                if (dl > 1e-3f) {
+                    s.vx = (dx / dl) * def.projSpeed;
+                    s.vy = (dy / dl) * def.projSpeed;
+                }
+            }
+            s.x += s.vx * dt;
+            s.y += s.vy * dt;
+
+            // Hit test: contact with the intended target, or any enemy within a small radius.
+            Enemy hit = def.splash ? null : enemyAlongShot(s);
+            if (hit == null && tgt != null && !tgt.isDead() && !tgt.gone()
+                    && dist(s.x, s.y, tgt.getX(), tgt.getY()) <= tgt.getBodyRadius() + 10f) {
+                hit = tgt;
+            }
+
+            if (def.splash) {
+                // Missile detonates when it reaches its (live) target; if the target died or
+                // vanished mid-flight, it travels a short fuse then detonates where it is.
+                boolean targetLive = tgt != null && !tgt.isDead() && !tgt.gone();
+                boolean arrived = targetLive
+                        ? dist(s.x, s.y, tgt.getX(), tgt.getY()) <= tgt.getBodyRadius() + 14f
+                        : s.clock >= 600;
+                if (arrived) {
+                    explodeMissile(def, s.x, s.y);
+                    it.remove();
+                    continue;
+                }
+            } else if (hit != null) {
+                hitEnemyShot(def, hit, s.x, s.y);
+                it.remove();
+                continue;
+            }
+
+            // Cull shots that flew far outside the arena.
+            if (mapImage != null) {
+                int m = 120;
+                if (s.x < -m || s.y < -m || s.x > mapImage.getWidth() + m
+                        || s.y > mapImage.getHeight() + m) {
+                    it.remove();
+                }
+            }
+        }
+    }
+
+    /** First live enemy whose body contains the shot point (for sniper/smg direct hits). */
+    private Enemy enemyAlongShot(WeaponShot s) {
+        for (Enemy e : enemySlots) {
+            if (e != null && !e.isDead() && !e.gone()
+                    && dist(s.x, s.y, e.getX(), e.getY()) <= e.getBodyRadius() + 6f) {
+                return e;
+            }
+        }
+        for (Enemy e : extraEnemies) {
+            if (e != null && !e.isDead() && !e.gone()
+                    && dist(s.x, s.y, e.getX(), e.getY()) <= e.getBodyRadius() + 6f) {
+                return e;
+            }
+        }
+        return null;
+    }
+
+    /** Applies a non-splash shot's damage + impact burst on a single enemy. */
+    private void hitEnemyShot(WeaponDef def, Enemy e, float ix, float iy) {
+        e.applyDamage(def.damage, ix, iy);
+        weaponImpacts.add(new WeaponFx(def, ix, iy));
+    }
+
+    /**
+     * Missile detonation: one big impact burst at the point plus {@link WeaponDef#damage} to
+     * every enemy within {@link WeaponDef#splashRadius} (closest to the blast take the full
+     * 20; farther ones are linearly falloff, min 1) so it "impacts all mobs in the vicinity".
+     */
+    private void explodeMissile(WeaponDef def, float ex, float ey) {
+        weaponImpacts.add(new WeaponFx(def, ex, ey));
+        java.util.List<Enemy> pool = new java.util.ArrayList<>();
+        for (Enemy e : enemySlots) {
+            if (e != null && !e.isDead() && !e.gone()) {
+                pool.add(e);
+            }
+        }
+        for (Enemy e : extraEnemies) {
+            if (e != null && !e.isDead() && !e.gone()) {
+                pool.add(e);
+            }
+        }
+        for (Enemy e : pool) {
+            float d = dist(ex, ey, e.getX(), e.getY());
+            if (d <= def.splashRadius) {
+                float falloff = 1f - (d / (def.splashRadius + 1f)) * 0.6f; // 1.0 near, 0.4 edge
+                int dmg = Math.max(1, Math.round(def.damage * falloff));
+                e.applyDamage(dmg, ex, ey);
+            }
+        }
+    }
+
+    /** Advances the one-shot impact bursts and drops finished ones. */
+    private void updateWeaponFx(long deltaMillis) {
+        tickWeaponFxList(weaponImpacts, deltaMillis);
+    }
+
+    private void tickWeaponFxList(java.util.List<WeaponFx> list, long deltaMillis) {
+        java.util.Iterator<WeaponFx> it = list.iterator();
+        while (it.hasNext()) {
+            WeaponFx f = it.next();
+            f.clock += (int) deltaMillis;
+            int dur = Math.max(1, f.def.impactFrames.size()) * f.def.impactFrameMs;
+            if (f.clock >= dur) {
+                it.remove();
+            }
+        }
+    }
+
+    /** Draws every live shot, rotated to its velocity so it reads as flying at the target. */
+    private void drawWeaponShots(Graphics2D g2d) {
+        if (weaponShots.isEmpty()) {
+            return;
+        }
+        Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        for (WeaponShot s : weaponShots) {
+            WeaponDef def = s.def;
+            if (def.projFrames.isEmpty()) {
+                continue;
+            }
+            BufferedImage img = def.projFrames.get(
+                    Math.min(s.frame, def.projFrames.size() - 1));
+            double drawH = def.projDraw * scale;
+            double drawW = drawH * (def.projAspect > 0f ? def.projAspect : 1f);
+            double px = offsetX + s.x * scale;
+            double py = offsetY + s.y * scale;
+            double ang = Math.atan2(s.vy, s.vx);
+            java.awt.geom.AffineTransform old = g2d.getTransform();
+            g2d.translate(px, py);
+            g2d.rotate(ang);
+            g2d.drawImage(img, (int) Math.round(-drawW / 2), (int) Math.round(-drawH / 2),
+                    (int) Math.round(drawW), (int) Math.round(drawH), null);
+            g2d.setTransform(old);
+        }
+        if (prev != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
+        }
+    }
+
+    /** Draws the one-shot weapon impact bursts (world-space, centred on their points). */
+    private void drawWeaponImpacts(Graphics2D g2d) {
+        if (weaponImpacts.isEmpty()) {
+            return;
+        }
+        Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        for (WeaponFx f : weaponImpacts) {
+            WeaponDef def = f.def;
+            if (def.impactFrames.isEmpty()) {
+                continue;
+            }
+            int fi = f.clock / def.impactFrameMs;
+            if (fi >= def.impactFrames.size()) {
+                fi = def.impactFrames.size() - 1;
+            }
+            BufferedImage img = def.impactFrames.get(fi);
+            int drawH = Math.max(1, (int) Math.round(def.impactDraw * scale));
+            int drawW = Math.max(1,
+                    (int) Math.round(drawH * (def.impactAspect > 0f ? def.impactAspect : 1f)));
+            int sx = offsetX + (int) Math.round(f.x * scale) - drawW / 2;
+            int sy = offsetY + (int) Math.round(f.y * scale) - drawH / 2;
+            g2d.drawImage(img, sx, sy, drawW, drawH, null);
+        }
+        if (prev != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
+        }
+    }
+
+    /** Clears all transient weapon state (shots, bursts, cooldown) — used on buff end/reset. */
+    private void clearWeaponState() {
+        currentWeapon = null;
+        weaponFireClock = 0;
+        weaponShots.clear();
+        weaponMuzzles.clear();
+        weaponImpacts.clear();
+    }
+
+    /** Unit x of the survivor's current facing (for a no-target fallback shot direction). */
+    private float facingDX() {
+        if (player == null) {
+            return 1f;
+        }
+        switch (player.getFacing()) {
+            case LEFT: return -1f;
+            case RIGHT: return 1f;
+            case UP: case DOWN: default: return 0f;
+        }
+    }
+
+    /** Unit y of the survivor's current facing (screen y grows downward). */
+    private float facingDY() {
+        if (player == null) {
+            return 1f;
+        }
+        switch (player.getFacing()) {
+            case UP: return -1f;
+            case DOWN: return 1f;
+            case LEFT: case RIGHT: default: return 0f;
+        }
     }
 
     /**
@@ -3825,6 +4353,10 @@ class GamePanel extends JPanel implements Runnable {
                     resolveMelee();
                     resolveBlock();
                     updateWitch(deltaMillis);
+                    // Accepted-weapon firing: E shoots the wielded weapon at the marked target.
+                    updateWeaponFiring(deltaMillis);
+                    updateWeaponShots(deltaMillis);
+                    updateWeaponFx(deltaMillis);
                     updateCoins(deltaMillis);
                     updateWaveSpawns(deltaMillis);
                     updateHealthSparkle(deltaMillis);
@@ -3981,8 +4513,14 @@ class GamePanel extends JPanel implements Runnable {
                     player.setBuffFlicker(false);
                 }
                 buffWeaponCol = 0;
+                // Stop wielding the weapon (in-flight shots/impacts still resolve and fade).
+                currentWeapon = null;
+                // The buff is over: fade the target reticle out (applies to all weapons).
+                endTargeting();
             }
         }
+        // Tick the target reticle every frame (auto-lock, click re-targets, and the fade-out).
+        updateTargeting(deltaMillis);
 
         // Always animate every idle power-up on the ground (and let a fresh one trigger the
         // collect only when no flow is already running).
@@ -4068,6 +4606,13 @@ class GamePanel extends JPanel implements Runnable {
                     if (player != null && buffWeaponCol != 0) {
                         player.setWeaponTop(buffWeaponCol);
                     }
+                    // Wield the matching firing weapon: pressing E now shoots at the marked
+                    // target with this weapon's art/rate/damage for the buff's duration.
+                    currentWeapon = weaponForColumn(buffWeaponCol);
+                    weaponFireClock = currentWeapon != null ? currentWeapon.fireMs : 0; // allow first shot immediately
+                    // Mark an enemy on the field with the TargetAsset reticle. This runs for
+                    // every accepted power-up (all weapons) since the buff is granted uniformly.
+                    beginTargeting();
                 }
             }
         }
@@ -4086,6 +4631,251 @@ class GamePanel extends JPanel implements Runnable {
         // Stop the survivor from moving; enemies are already frozen by the stage gate.
         controlsEnabled = false;
         input.setLocked(true);
+    }
+
+    /**
+     * Hard-clears every reticle field. Used on death-revive and quit-to-title so a fresh run
+     * never shows a stale mark and the reticle does not linger across state resets.
+     */
+    private void resetTargeting() {
+        targetActive = false;
+        targetFading = false;
+        targetFadeMs = 0;
+        targetPlaced = false;
+        targetRef = null;
+        targetOnClock = 0;
+        targetTravelClock = 0;
+        targetClickPending = false;
+        // Full targeting teardown also drops the wielding/weapon runtime state.
+        clearWeaponState();
+    }
+
+    /**
+     * Places the TargetAsset reticle on an enemy when a power-up is accepted (all weapons).
+     * Called from the game-loop thread the same frame the buff is granted. If the field has any
+     * living enemies, one is chosen at random (a fresh mark on the field); otherwise the
+     * reticle simply waits idle until the player clicks an enemy (see {@link #updateTargeting}).
+     */
+    private void beginTargeting() {
+        targetActive = true;
+        targetFading = false;
+        targetFadeMs = 0;
+        targetPlaced = false;
+        targetRef = null;
+        targetOnClock = 0;
+        targetTravelClock = 0;
+        targetClickPending = false;
+        // Spawn the reticle on the survivor so the first (auto) lock visually flies out to them.
+        if (player != null) {
+            targetCurX = player.getX();
+            targetCurY = player.getY();
+        }
+        targetFromX = targetCurX;
+        targetFromY = targetCurY;
+    }
+
+    /**
+     * Chooses a first enemy to mark when the reticle activates, if the field has one. Called
+     * from the world tick ({@link #updateTargeting}) so it runs on the loop thread with a valid
+     * camera transform and full enemy snapshot.
+     */
+    private void pickInitialTarget() {
+        java.util.List<Enemy> pool = new java.util.ArrayList<>();
+        for (Enemy e : enemySlots) {
+            if (e != null && !e.isDead() && !e.isFrozen() && !e.gone()) {
+                pool.add(e);
+            }
+        }
+        for (Enemy e : extraEnemies) {
+            if (e != null && !e.isDead() && !e.isFrozen() && !e.gone()) {
+                pool.add(e);
+            }
+        }
+        if (pool.isEmpty()) {
+            // Nothing alive to mark yet; wait for a click. Stay placed but no glide.
+            targetPlaced = true;
+            return;
+        }
+        Enemy chosen = pool.get(waveRandom.nextInt(pool.size()));
+        setTargetLock(chosen);
+        targetPlaced = true;
+    }
+
+    /** Starts (or restarts) the reticle's glide toward {@code enemy}, replaying frames 1-4. */
+    private void setTargetLock(Enemy enemy) {
+        targetRef = enemy;
+        // Anchor the start-of-glide to wherever the reticle currently is (world space).
+        targetFromX = targetCurX;
+        targetFromY = targetCurY;
+        targetTravelClock = 0;
+        // Restart the 1-2-3-4 loop from frame 1 on every (re)lock, and keep it looping after.
+        targetAnimClock = 0;
+    }
+
+    /**
+     * Every frame, advance the reticle: pick the initial enemy if not yet placed, consume a
+     * click re-target, ease toward the live target, tick the frame clock, and handle the
+     * buff-end fade-out. All work happens on the loop thread so {@link #targetRef} stays
+     * consistent with the enemy world.
+     */
+    private void updateTargeting(long deltaMillis) {
+        int dt = (int) deltaMillis;
+        // If the buff has already ended (targetActive flipped false), run the fade-out only.
+        if (!targetActive) {
+            if (targetFading) {
+                targetFadeMs -= dt;
+                if (targetFadeMs <= 0) {
+                    targetFadeMs = 0;
+                    targetFading = false;
+                    targetRef = null;
+                }
+            }
+            targetClickPending = false; // stale click while no buff
+            return;
+        }
+        targetOnClock += dt;
+        // Once activated, pick the first enemy if we haven't placed the reticle yet.
+        if (!targetPlaced) {
+            pickInitialTarget();
+        }
+        // Consume a pending click re-target: hit-test against every live enemy and, on a hit,
+        // glide the reticle there (replaying frames 1-4 via the travel clock reset).
+        if (targetClickPending) {
+            targetClickPending = false;
+            // The click handler already converted the screen point to map-space on the EDT.
+            Enemy hit = enemyAtMapPoint(targetClickX, targetClickY);
+            if (hit != null) {
+                setTargetLock(hit);
+            }
+            // If no enemy was clicked, the reticle simply stays on its current target (or
+            // its last known position if the previous target died), which matches "click an
+            // enemy" semantics — a miss is a no-op.
+        }
+        // Advance the (re)lock glide clock; the reticle draws at an eased position between
+        // (targetFromX, targetFromY) and the live target position during that window.
+        if (targetTravelClock < TARGET_TRAVEL_MS) {
+            targetTravelClock += dt;
+            if (targetTravelClock > TARGET_TRAVEL_MS) {
+                targetTravelClock = TARGET_TRAVEL_MS;
+            }
+        }
+        // Follow the live target's current world position so the reticle rides the enemy as it
+        // walks. During the (re)lock glide the centre eases from the old spot to the live one.
+        if (targetRef != null && !targetRef.isDead() && !targetRef.gone()) {
+            if (targetTravelClock >= TARGET_TRAVEL_MS) {
+                targetCurX = targetRef.getX();
+                targetCurY = targetRef.getY();
+            } else {
+                float t = easeOut(clamp01(targetTravelClock / (float) TARGET_TRAVEL_MS));
+                targetCurX = targetFromX + (targetRef.getX() - targetFromX) * t;
+                targetCurY = targetFromY + (targetRef.getY() - targetFromY) * t;
+            }
+        } else {
+            // Target vanished: keep the reticle where it last was; the player must re-click.
+            targetRef = null;
+        }
+        // Advance the looping 1-2-3-4 reticle clock (this keeps running so the mark never
+        // freezes; each (re)lock restarts it from frame 1 via setTargetLock).
+        targetAnimClock += dt;
+    }
+
+    /** Hit-tests a map-space point against every live enemy on the field. */
+    private Enemy enemyAtMapPoint(float mx, float my) {
+        Enemy best = null;
+        float bestDist = Float.MAX_VALUE;
+        for (Enemy e : enemySlots) {
+            if (e == null || e.isDead() || e.gone()) {
+                continue;
+            }
+            float r = e.getBodyRadius() + TARGET_CLICK_PAD;
+            float d = dist(mx, my, e.getX(), e.getY());
+            if (d <= r && d < bestDist) {
+                best = e;
+                bestDist = d;
+            }
+        }
+        for (Enemy e : extraEnemies) {
+            if (e == null || e.isDead() || e.gone()) {
+                continue;
+            }
+            float r = e.getBodyRadius() + TARGET_CLICK_PAD;
+            float d = dist(mx, my, e.getX(), e.getY());
+            if (d <= r && d < bestDist) {
+                best = e;
+                bestDist = d;
+            }
+        }
+        return best;
+    }
+
+    /** Called by the buff-expiry branch to kick off the reticle fade-out. */
+    private void endTargeting() {
+        if (!targetActive) {
+            return;
+        }
+        targetActive = false;
+        targetFading = true;
+        targetFadeMs = TARGET_FADE_MS;
+    }
+
+    /**
+     * Draws the TargetAsset reticle in screen space. Frames 1-4 loop during the initial
+     * lock / each re-target travel; once the travel clock settles the reticle holds on the
+     * last frame while it sits on a target. Fades in over the buff's first {@code FADE_MS}
+     * and out over {@link #TARGET_FADE_MS} at end-of-buff.
+     */
+    private void paintTargetReticle(Graphics2D g2d) {
+        if (!targetActive && !targetFading) {
+            return;
+        }
+        // Don't strand a reticle on the spawn point before any enemy has actually been marked
+        // (e.g. the field was empty at accept and the player has not clicked one yet).
+        if (targetRef == null && !targetFading) {
+            return;
+        }
+        if (targetFrames.isEmpty()) {
+            return;
+        }
+        int n = targetFrames.size();
+        // Continuously loop TargetAsset frames 1-2-3-4 while the reticle is on a target (the
+        // clock runs forever; each (re)lock rewinds it to frame 1 so the sequence replays).
+        int frame = (int) ((targetAnimClock / (long) TARGET_FRAME_MS) % n);
+        BufferedImage img = targetFrames.get(frame);
+        // Size relative to the currently locked enemy's sprite (falls back to a fixed 64).
+        float enemyPx = targetRef != null ? targetRef.getSpriteDrawSize() : 64f;
+        float baseMapPx = enemyPx * TARGET_DRAW_FRAC;
+        int drawH = Math.max(1, (int) Math.round(baseMapPx * scale));
+        int drawW = Math.max(1, (int) Math.round(drawH * (targetAspect > 0f ? targetAspect : 1f)));
+        // Anchor the mark over the enemy's head/face: lift it above the sprite centre by a
+        // fraction of the enemy's own size (in map px) so it reads as sitting on the face.
+        float headLiftMapPx = enemyPx * TARGET_HEAD_LIFT_FRAC;
+        int cx = offsetX + (int) Math.round(targetCurX * scale);
+        int cy = offsetY + (int) Math.round((targetCurY - headLiftMapPx) * scale);
+        int sx = cx - drawW / 2;
+        int sy = cy - drawH / 2;
+        // Fade-in over the first buff frames, hold at 1, then fade-out after the buff ends.
+        float alpha = 1f;
+        if (targetFading) {
+            alpha = clamp01(targetFadeMs / (float) TARGET_FADE_MS);
+        } else {
+            float fadeIn = clamp01(targetOnClock / (float) POWERUP_BUFF_FADE_MS);
+            if (fadeIn < 0.999f) {
+                alpha = fadeIn;
+            }
+        }
+        Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        if (alpha >= 0.999f) {
+            g2d.drawImage(img, sx, sy, drawW, drawH, null);
+        } else {
+            java.awt.image.RescaleOp op = new java.awt.image.RescaleOp(
+                    new float[] { 1f, 1f, 1f, alpha }, new float[] { 0f, 0f, 0f, 0f }, null);
+            g2d.drawImage(op.filter(img, null), sx, sy, drawW, drawH, null);
+        }
+        if (prev != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
+        }
     }
 
     /**
@@ -4756,6 +5546,9 @@ class GamePanel extends JPanel implements Runnable {
         }
         // Witch projectiles fly over the sprites; impact burst sits on top of them.
         drawWitchProjectiles(g2d);
+        // Accepted-weapon shots fly over sprites and their impact bursts land on top.
+        drawWeaponShots(g2d);
+        drawWeaponImpacts(g2d);
         // Reflective block FX draws on top so the deflection flash reads as a highlight.
         if (player != null) {
             player.drawBlockFx(g2d, scale, offsetX, offsetY);
@@ -4770,6 +5563,8 @@ class GamePanel extends JPanel implements Runnable {
         paintCommunicationBubble(g2d);
         // Accepted-power-up buff gif rides beside the survivor's head for the buff duration.
         paintBuffFx(g2d);
+        // TargetAsset reticle marks the enemy locked onto for the accepted power-up's duration.
+        paintTargetReticle(g2d);
         // Coin pickups lie on the floor: drawn over the scene, under the FX/HUD.
         drawCoins(g2d);
         // Power-ups (idle on the ground + the one flying into the player) sit with coins.
@@ -5951,6 +6746,7 @@ class GamePanel extends JPanel implements Runnable {
         buffGranted = false;
         buffRemainingMs = 0;
         buffClockMs = 0;
+        resetTargeting();
     }
 
     /**
@@ -5984,6 +6780,7 @@ class GamePanel extends JPanel implements Runnable {
         buffGranted = false;
         buffRemainingMs = 0;
         buffClockMs = 0;
+        resetTargeting();
         // Reset the death→reanimate flow.
         deathPhase = DeathPhase.NONE;
         deathPhaseMillis = 0;
@@ -7213,6 +8010,16 @@ class GamePanel extends JPanel implements Runnable {
                 resolvePowerUpChoice(false);
             }
             return;
+        }
+        // While an accepted power-up buff is up, clicking an enemy moves the TargetAsset
+        // reticle onto it (replaying frames 1-4). Convert the screen click to map space right
+        // here on the EDT (paintComponent already wrote the camera transform on this thread),
+        // then stash it for the game-loop thread to hit-test against the live enemy world.
+        if (buffActive && targetActive) {
+            double invScale = scale != 0.0 ? 1.0 / scale : 1.0;
+            targetClickX = (float) ((mx - offsetX) * invScale);
+            targetClickY = (float) ((my - offsetY) * invScale);
+            targetClickPending = true;
         }
         // The heart is on-screen and fillable during both the narrator dialogue and the
         // minigame, so clicks count in either phase (matching what paintDeathSequence draws).
