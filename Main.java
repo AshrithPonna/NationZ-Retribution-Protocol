@@ -3252,6 +3252,12 @@ class GamePanel extends JPanel implements Runnable {
     private static final int BOSS_CLAW_IMPACT_FRAME_MS = 85;
     /** Distance (map px) from the locked strike point at which the claw connects. */
     private static final float BOSS_CLAW_HIT_RADIUS = 150f;
+    /**
+     * How far in front of the boss (toward the player) the claw's strike point — and thus
+     * its AttackIndicatorBoss telegraph — is locked, so the cue reads as coming from the
+     * boss rather than marking the survivor.
+     */
+    private static final float BOSS_CLAW_STRIKE_DIST = 220f;
     /** Ground draw size (map px) of the claw telegraph/impact bursts. */
     private static final int BOSS_CLAW_DRAW = 150;
     /** Boss meteor attack: 20 s cadence, target marker, then a falling meteor. */
@@ -3265,9 +3271,9 @@ class GamePanel extends JPanel implements Runnable {
     /** ms of screen shake after the meteor lands. */
     private static final int BOSS_METEOR_SHAKE_MS = 650;
     /** Radius (map px) around the impact point that deals damage. */
-    private static final float BOSS_METEOR_RADIUS = 160f;
+    private static final float BOSS_METEOR_RADIUS = 230f;
     /** Ground draw size (map px) of the meteor target marker. */
-    private static final int BOSS_METEOR_TARGET_DRAW = 110;
+    private static final int BOSS_METEOR_TARGET_DRAW = 190;
     /** Boss claw/meteor damage to the survivor: a quarter of max health (25). */
     private static final int BOSS_MELEE_DAMAGE_TO_PLAYER = Player.MAX_HEALTH / 4;
     private static final int BOSS_METEOR_DAMAGE = Player.MAX_HEALTH / 4;
@@ -5255,8 +5261,12 @@ class GamePanel extends JPanel implements Runnable {
         float py = player != null ? player.getY() : 0f;
 
         // The accepted-power-up buff runs independently of the choice flow (it persists while
-        // the world is unfrozen), so tick it on every frame here.
-        if (buffActive) {
+        // the world is unfrozen), so tick it on every frame here — EXCEPT while the survivor
+        // is dead: the death phase freezes the buff timer (and its end-of-buff flicker), so a
+        // survivor who dies mid-buff doesn't get stuck flickering through the death sequence.
+        // On revive the buff simply resumes with whatever time was left.
+        if (buffActive && (player == null || !player.isDead())
+                && deathPhase == DeathPhase.NONE) {
             buffClockMs += dt;
             buffRemainingMs -= dt;
             // Last two seconds (the 8s mark of the 10s buff): flicker the survivor (they can
@@ -6103,9 +6113,24 @@ class GamePanel extends JPanel implements Runnable {
                 bossMeleeClockMs += deltaMillis;
                 if (bossMeleeClockMs >= BOSS_CLAW_INTERVAL_MS) {
                     bossMeleeClockMs = 0;
-                    // Lock the strike point to the player's current position.
-                    bossClawStrikeX = player != null ? player.getX() : (float) bossX;
-                    bossClawStrikeY = player != null ? player.getY() : (float) bossY;
+                    // Lock the strike point a fixed distance in front of the boss, along
+                    // the boss→player axis: the telegraph sits close to the boss so the
+                    // survivor gets a clear "it's winding up toward me" cue.
+                    float cbx = (float) bossX;
+                    float cby = (float) bossY - bossBodyCenterOffset();
+                    if (player != null && !player.isDead()) {
+                        float sdx = player.getX() - cbx;
+                        float sdy = player.getY() - cby;
+                        float sd = (float) Math.sqrt(sdx * sdx + sdy * sdy);
+                        if (sd < 1e-3f) {
+                            sd = 1e-3f;
+                        }
+                        bossClawStrikeX = cbx + (sdx / sd) * BOSS_CLAW_STRIKE_DIST;
+                        bossClawStrikeY = cby + (sdy / sd) * BOSS_CLAW_STRIKE_DIST;
+                    } else {
+                        bossClawStrikeX = cbx;
+                        bossClawStrikeY = cby + BOSS_CLAW_STRIKE_DIST;
+                    }
                     bossClawPhase = BossClawPhase.INDICATOR;
                     bossClawPhaseMs = 0;
                 }
@@ -6271,7 +6296,7 @@ class GamePanel extends JPanel implements Runnable {
             float t = clamp01((float) (bossMeteorPhaseMs / (float) BOSS_METEOR_FALL_MS));
             int fi = (int) (t * (bossMeteorFrames.size() - 1));
             BufferedImage img = bossMeteorFrames.get(Math.min(fi, bossMeteorFrames.size() - 1));
-            int size = Math.max(1, (int) Math.round((60 + 200 * t) * scale));
+            int size = Math.max(1, (int) Math.round((110 + 260 * t) * scale));
             int w = Math.max(1, (int) Math.round(size * img.getWidth() / (float) img.getHeight()));
             int cx = offsetX + (int) Math.round(bossMeteorX * scale);
             int cy = offsetY + (int) Math.round(bossMeteorY * scale);
@@ -7942,6 +7967,12 @@ class GamePanel extends JPanel implements Runnable {
         dialogueLineMillis = 0;
         dialogueActive = true;
         input.setLocked(true);
+        // Drop the buff's "time's almost up" body flicker: the buff timer is frozen for the
+        // whole death phase (see updatePowerUps), and re-arming this flag every frame would
+        // leave the survivor flickering in a loop through the death dialogue/minigame.
+        if (player != null) {
+            player.setBuffFlicker(false);
+        }
     }
 
     /**
