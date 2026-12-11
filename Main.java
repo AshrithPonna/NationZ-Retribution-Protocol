@@ -2471,6 +2471,7 @@ class PowerUpPickup {
     static final int IDLE = 0;     // landed, looping frames 1-4 on the ground
     static final int COLLECT = 1;  // travelling to the player on frames 5-8
     static final int DONE = 2;     // absorbed; the choice flow has been triggered
+    static final int INTRO = 3;    // spawning: PowerUpIntroAsset plays, then lands as IDLE
 
     float x;
     float y;
@@ -2551,6 +2552,46 @@ class ImpactFx {
 }
 
 /**
+ * A boss missile in flight: a straight projectile (drawn from the accepted missile weapon's
+ * art) launched by the Harebinger at the survivor. Detonates a cosmetic impact burst and
+ * damages the player on contact, or simply fizzles once its short fuse runs out.
+ */
+class BossMissile {
+    float x, y;
+    float vx, vy;
+    int clock = 0;
+    int frame = 0;
+    final int damage;
+    BossMissile(float x, float y, float vx, float vy, int damage) {
+        this.x = x;
+        this.y = y;
+        this.vx = vx;
+        this.vy = vy;
+        this.damage = damage;
+    }
+}
+
+/**
+ * A boss arcane/fire beam: a telegraphed world-space line that the Harebinger lances along
+ * the direction it faced at launch. After a brief windup the beam goes "hot" and damages the
+ * survivor once if they are standing within its width along its length. Purely aimed at
+ * launch, so the player can step out of the line to avoid it.
+ */
+class BossBeam {
+    float x, y;          // origin (the boss, at launch)
+    float ang;           // world angle (radians) of the beam direction
+    float len;           // reach in map px
+    int clock = 0;       // elapsed ms since launched
+    boolean hit = false; // already damaged the player this cast
+    BossBeam(float x, float y, float ang, float len) {
+        this.x = x;
+        this.y = y;
+        this.ang = ang;
+        this.len = len;
+    }
+}
+
+/**
  * Per-weapon art + tuning for the accepted power-up weapons (sniper / submachine / missile).
  * Holds the loaded shot-strip and impact-grid frames plus fire-rate, damage and projectile
  * behaviour. A single shared instance per weapon type lives on the panel; {@link #fireMs}
@@ -2577,6 +2618,13 @@ class WeaponDef {
     int projFrameMs = 60;
     int impactDraw = 100;
     int impactFrameMs = 55;
+    /**
+     * When true the projectile strip is anchored by its TAIL at the muzzle and extends forward
+     * along its velocity (nose ahead), rather than being centred on the shot point. Use this for
+     * long tracers (the sniper beam) so the streak leaves the survivor instead of half of it
+     * rendering behind them.
+     */
+    boolean forwardAnchored = false;
 }
 
 /** A single accepted-weapon shot in flight, homing on {@code target} until it connects. */
@@ -2792,8 +2840,8 @@ class GamePanel extends JPanel implements Runnable {
     private BufferedImage barOver;
     // Larger padding keeps the HUD well clear of the panel edge; the bar is drawn
     // at a fraction of its native 256x40 size so it reads as a compact widget.
-    private static final int HEALTH_BAR_PAD = 40;
-    private static final float HEALTH_BAR_SCALE = 0.62f;
+    private static final int HEALTH_BAR_PAD = 48;
+    private static final float HEALTH_BAR_SCALE = 0.5f;
 
     /**
      * Coin pickup system: {@code coinSpin} holds the first 7 frames of
@@ -2815,6 +2863,10 @@ class GamePanel extends JPanel implements Runnable {
     private float powerUpRevealAspect = 1f;
     /** Live ground power-ups awaiting collection. */
     private final java.util.List<PowerUpPickup> powerUps = new java.util.ArrayList<>();
+    /** Intro burst frames (PowerUpIntroAsset.png, 8x2 grid) played at a spawn spot. */
+    private final java.util.List<BufferedImage> powerUpIntroFrames = new java.util.ArrayList<>();
+    /** Aspect ratio (w/h) of one PowerUpIntroAsset tile. */
+    private float powerUpIntroAspect = 1f;
     /** Current weapon-choice flow stage (world is frozen while not {@code NONE}). */
     private volatile PowerUpStage powerUpStage = PowerUpStage.NONE;
     /** The single power-up driving the active collect/reveal (null when idle). */
@@ -2956,6 +3008,16 @@ class GamePanel extends JPanel implements Runnable {
     private static final double POWERUP_REVEAL_FRAC = 0.42;
     /** Chance (out of 1000) that a Wave Two kill drops a power-up in addition to its coin. */
     private static final int POWERUP_DROP_PERMILLE = 140;
+    /** ms per intro-burst frame (PowerUpIntroAsset, 16 frames). */
+    private static final int POWERUP_INTRO_FRAME_MS = 130;
+    /** Ground draw height (map px) of the 104x112 intro tiles. */
+    private static final int POWERUP_INTRO_DRAW = 84;
+    /** How often (ms) a fresh power-up spawns during Wave Three. */
+    private static final long POWERUP_INTRO_INTERVAL_MS = 12000;
+    /** Max simultaneous ground power-ups (intro spawner stops above this). */
+    private static final int POWERUP_MAX_LIVE = 3;
+    /** Min distance (map px) the intro spawn keeps from the boss body. */
+    private static final float POWERUP_SPAWN_MIN_BOSS_DIST = 420f;
 
     /** ms for the gray wash (and reveal animation) to fade in. */
     private static final int POWERUP_BG_FADE_MS = 420;
@@ -3040,36 +3102,38 @@ class GamePanel extends JPanel implements Runnable {
     };
 
     /**
-     * Wave One finale beat 1: the {@code ???} narrator concedes after wiping the field.
+     * Wave Three finale beat 1: the Harebinger concedes after wiping the field. (The {@code ???}
+     * narrator and the Harebinger are the same entity, so once it commits to appearing it speaks
+     * under its own name for the rest of the cinematic.)
      */
     private static final String[][] FINALE_CONCEDE_LINES = {
-            {"???", "You've surprised me, I must admit."},
+            {"THE HAREBINGER", "You've surprised me, I must admit."},
     };
     /**
-     * Wave One finale beat 2: {@code ???} offers to let the survivor walk, prompting the
-     * survivor to demand a confrontation (camera pushes in on the survivor to speak it).
+     * Finale beat 2: the Harebinger offers to let the survivor walk, prompting the survivor to
+     * demand a confrontation (camera pushes in on the survivor to speak it).
      */
     private static final String[][] FINALE_LETGO_LINES = {
-            {"???", "I guess, with this, I'll have to let you go..."},
+            {"THE HAREBINGER", "I guess, with this, I'll have to let you go..."},
     };
     /** Spoken by the SURVIVOR while the camera is tight on them. */
     private static final String[][] FINALE_SURVIVOR_LINES = {
             {"SURVIVOR", "No...you are the cause of all of this, face me."},
     };
-    /** The {@code ???} answers the demand with silence (camera eases back out). */
+    /** The Harebinger answers the demand with silence (camera eases back out). */
     private static final String[][] FINALE_SILENCE_LINES = {
-            {"???", "*Silence*"},
+            {"THE HAREBINGER", "*Silence*"},
     };
     /**
-     * The {@code ???} announces the Harebinger. The word "Harebinger" renders in animated
+     * The Harebinger announces its own arrival. The word "Harebinger" renders in animated
      * rainbow (see {@link #finaleRainbowToken}) while the whole line waves.
      */
     private static final String[][] FINALE_ANNOUNCE_LINES = {
-            {"???", "The Harebinger has arrived."},
+            {"THE HAREBINGER", "The Harebinger has arrived."},
     };
     /** Spoken by the Harebinger itself once it drops on the field (camera on the hare). */
     private static final String[][] FINALE_HARE_LINES = {
-            {"???", "The time has arrived."},
+            {"THE HAREBINGER", "The time has arrived."},
     };
     /** The token in the announcement line that should read as rainbow text. */
     private static final String FINALE_RAINBOW_TOKEN = "Harebinger";
@@ -3090,6 +3154,167 @@ class GamePanel extends JPanel implements Runnable {
     private double finaleFocusY = 0.0;
     /** Per-frame idle clock for the on-field hare sprite. */
     private long hareAnimMillis = 0;
+
+    // ===================== Wave Three boss combat (the Harebinger) =====================
+
+    /**
+     * Lines the Harebinger cycles through (one chosen at random each time it teleports).
+     * Drawn under the {@code THE HAREBINGER} name + narrator portrait, like the finale beats.
+     */
+    private static final String[][] BOSS_TAUNTS = {
+            {"THE HAREBINGER", "You're not getting away with this."},
+            {"THE HAREBINGER", "Your end is inevitable."},
+            {"THE HAREBINGER", "Hahahahaha, close one...if that were true."},
+            {"THE HAREBINGER", "Your demise awaits."},
+    };
+
+    /** Teleport cadence and the witch-summon cadence (ms). */
+    private static final int BOSS_TELEPORT_INTERVAL_MS = 20000;
+    private static final int BOSS_WITCH_INTERVAL_MS = 15000;
+    /** The boss moves/attacks a beat after teleporting so it isn't instant on arrival. */
+    private static final int BOSS_TELEPORT_DURATION_MS = 1200;
+
+    /** Boss missile tuning: speed (map px/s), per-hit damage, and draw size (map px). */
+    private static final float BOSS_MISSILE_SPEED = 360f;
+    private static final int BOSS_MISSILE_DAMAGE = Player.MAX_HEALTH / 6;
+    private static final int BOSS_MISSILE_DRAW = 64;
+    private static final int BOSS_MISSILE_FRAME_MS = 55;
+    private static final int BOSS_MISSILE_FUSE_MS = 2600;
+    /** How many missiles a single barrage spreads in a fan. */
+    private static final int BOSS_MISSILE_COUNT = 3;
+
+    /** Boss beam tuning: windup before it ignites, how long it stays hot, width, and reach. */
+    private static final int BOSS_BEAM_WINDUP_MS = 650;
+    private static final int BOSS_BEAM_HOT_MS = 450;
+    private static final float BOSS_BEAM_WIDTH = 46f;
+    private static final float BOSS_BEAM_LEN = 1200f;
+    private static final int BOSS_BEAM_DAMAGE = Player.MAX_HEALTH / 5;
+
+    /**
+     * Live boss combat state (loop-thread only). {@link #bossActive} gates the whole system
+     * and is set true once Wave Three begins. {@link #bossX}/{@link #bossY} are the boss's
+     * world position (it starts at the finale spawn point and teleports around the arena).
+     * The two clocks drive the 20 s teleport cycle and the 15 s witch-summon cycle; {@link
+     * #bossAttackIndex} cycles missiles → witch-summon → beam on each teleport. The teleport
+     * burst is played as a second, moving copy of the {@link #bossTeleportFrames} at {@link
+     * #bossTeleportMillis}.
+     */
+    private boolean bossActive = false;
+    private double bossX = 0.0;
+    private double bossY = 0.0;
+    private long bossTeleportClockMs = 0;
+    private long bossWitchClockMs = 0;
+    private int bossAttackIndex = 0;
+    /** Counts up during a teleport burst (0 → BOSS_TELEPORT_DURATION_MS), then resets. */
+    private long bossTeleportMillis = -1;
+    private double bossTeleportFromX = 0.0;
+    private double bossTeleportFromY = 0.0;
+    private double bossTeleportToX = 0.0;
+    private double bossTeleportToY = 0.0;
+    private final java.util.List<BossMissile> bossMissiles = new java.util.ArrayList<>();
+    private final java.util.List<BossBeam> bossBeams = new java.util.ArrayList<>();
+    private final java.util.Random bossRandom = new java.util.Random();
+    /** Cap on how many witches the boss may field at once (avoids flooding the arena). */
+    private static final int BOSS_MAX_WITCHES = 3;
+    /** Boss health pool: 300 hp (melee chips 10/swing; weapon damage scales with the gun). */
+    private static final int BOSS_MAX_HEALTH = 300;
+    /** Damage the survivor's melee swing does to the boss per hit. */
+    private static final int BOSS_MELEE_DAMAGE = 10;
+    /** Wave Three spawn point (map px): the Harebinger drops in the lower-left of the arena. */
+    private static final double BOSS_SPAWN_X = 508.0;
+    private static final double BOSS_SPAWN_Y = 832.0;
+    /**
+     * Kite behaviour (mirrors the witch's stand-off band): the boss backs away while the
+     * player is inside {@link #BOSS_MIN_DIST} and pushes back in when the gap exceeds
+     * {@link #BOSS_LEASH}, so it always faces the player and stays reachable.
+     */
+    private static final float BOSS_MIN_DIST = 300f;
+    private static final float BOSS_LEASH = 600f;
+    /** Boss walk speed (map px/s). Under the player's 320 so the survivor can close in. */
+    private static final float BOSS_MOVE_SPEED = 240f;
+    /** How long (ms) the boss death fade plays before it is cleared from the field. */
+    private static final int BOSS_DEATH_FADE_MS = 1400;
+    /** ms after a hit during which the boss flashes red. */
+    private static final int BOSS_HIT_FLASH_MS = 150;
+    /** Witch-summon gate: the boss only starts summoning this far into Wave Three. */
+    private static final long BOSS_WITCH_GATE_MS = 30000;
+    /** Boss claw (melee) attack: 15 s cadence, telegraph, then a swing. */
+    private static final long BOSS_CLAW_INTERVAL_MS = 15000;
+    /** ms the AttackIndicatorBoss telegraph plays before the swing. */
+    private static final int BOSS_CLAW_INDICATOR_MS = 900;
+    /** ms per telegraph frame (AttackIndicatorBoss, 4 frames). */
+    private static final int BOSS_CLAW_INDICATOR_FRAME_MS = 225;
+    /** ms the BossAttack swing animation plays. */
+    private static final int BOSS_CLAW_SWING_MS = 520;
+    /** ms per swing frame (BossAttack, 6 frames). */
+    private static final int BOSS_CLAW_SWING_FRAME_MS = 86;
+    /** ms per impact frame (BossAttackImpact, 8 frames). */
+    private static final int BOSS_CLAW_IMPACT_FRAME_MS = 85;
+    /** Distance (map px) from the locked strike point at which the claw connects. */
+    private static final float BOSS_CLAW_HIT_RADIUS = 150f;
+    /** Ground draw size (map px) of the claw telegraph/impact bursts. */
+    private static final int BOSS_CLAW_DRAW = 150;
+    /** Boss meteor attack: 20 s cadence, target marker, then a falling meteor. */
+    private static final long BOSS_METEOR_INTERVAL_MS = 20000;
+    /** ms the MeteorTarget marker plays. */
+    private static final int BOSS_METEOR_TARGET_MS = 1400;
+    /** ms per target-marker frame (MeteorTarget, 8 frames). */
+    private static final int BOSS_METEOR_TARGET_FRAME_MS = 175;
+    /** ms the MeteorAttack fall animation plays. */
+    private static final int BOSS_METEOR_FALL_MS = 700;
+    /** ms of screen shake after the meteor lands. */
+    private static final int BOSS_METEOR_SHAKE_MS = 650;
+    /** Radius (map px) around the impact point that deals damage. */
+    private static final float BOSS_METEOR_RADIUS = 160f;
+    /** Ground draw size (map px) of the meteor target marker. */
+    private static final int BOSS_METEOR_TARGET_DRAW = 110;
+    /** Boss claw/meteor damage to the survivor: a quarter of max health (25). */
+    private static final int BOSS_MELEE_DAMAGE_TO_PLAYER = Player.MAX_HEALTH / 4;
+    private static final int BOSS_METEOR_DAMAGE = Player.MAX_HEALTH / 4;
+
+    enum BossClawPhase { IDLE, INDICATOR, SWING }
+    enum BossMeteorPhase { IDLE, TARGET, FALL }
+
+    /** Boss health (loop-thread only); the bar reads bossHealthRatio. */
+    private int bossHealth = BOSS_MAX_HEALTH;
+    /** True once the boss has died; the death fade plays, then it is cleared. */
+    private boolean bossDefeated = false;
+    /** ms into the death fade (0..BOSS_DEATH_FADE_MS) once defeated. */
+    private long bossDeathClockMs = 0;
+    /** ms the boss hit-flash has been running (counts down). */
+    private int bossHitFlashMs = 0;
+    /** Total ms the boss has been alive in Wave Three (drives the witch gate). */
+    private long bossWaveElapsedMs = 0;
+    /** ms accumulator for the 15 s claw cycle. */
+    private long bossMeleeClockMs = 0;
+    /** ms accumulator for the 20 s meteor cycle. */
+    private long bossMeteorClockMs = 0;
+    /** Current claw phase. */
+    private BossClawPhase bossClawPhase = BossClawPhase.IDLE;
+    /** ms within the current claw phase. */
+    private long bossClawPhaseMs = 0;
+    /** Where the claw was aimed when the telegraph started (locked to the player). */
+    private float bossClawStrikeX = 0f;
+    private float bossClawStrikeY = 0f;
+    /** ms clock for the one-shot impact burst (-1 = none playing). */
+    private long bossClawImpactMs = -1;
+    private float bossClawImpactX = 0f;
+    private float bossClawImpactY = 0f;
+    /** Current meteor phase. */
+    private BossMeteorPhase bossMeteorPhase = BossMeteorPhase.IDLE;
+    /** ms within the current meteor phase. */
+    private long bossMeteorPhaseMs = 0;
+    /** The point the meteor is aimed at (chosen at the start of the target phase). */
+    private float bossMeteorX = 0f;
+    private float bossMeteorY = 0f;
+    /** ms of screen shake remaining after the meteor lands (counts down). */
+    private long bossMeteorShakeMs = 0;
+    /** Free-running clock for the meteor shake sines. */
+    private long bossShakeClockMs = 0;
+    /** True while the reticle is locked on the boss instead of an enemy. */
+    private boolean targetBossLocked = false;
+    /** ms accumulator for the 12 s power-up intro spawner (Wave Three only). */
+    private long powerUpIntroClockMs = 0;
 
     /** The witch's spawn beat: a single {@code WITCH} screech, no portrait. */
     private static final String[][] WITCH_SCREECH_LINES = {
@@ -3249,8 +3474,13 @@ class GamePanel extends JPanel implements Runnable {
     private static final int WAVE_COUNTDOWN_MS = 45000; // Wave One timer: 45 s after the banner
     /** Wave Two is a longer 1:30 countdown ("The Puppets"). */
     private static final int WAVE2_COUNTDOWN_MS = 90000;
-    /** Wave Three ("The Harebinger") countdown length. */
-    private static final int WAVE3_COUNTDOWN_MS = 120000;
+    /**
+     * Wave Three ("The Harebinger") overlay hold. There is no countdown timer for this wave
+     * (it is replaced by the boss health bar), so the wave overlay only shows the banner plus
+     * a short hold before fading out; the persistent bar is driven separately by
+     * {@link #bossBarMillis}.
+     */
+    private static final int WAVE3_COUNTDOWN_MS = 600;
     private static final int WAVE_FADE_MS = 600;        // cross-fade / fade-out
     /**
      * The active wave's banner text + countdown length. {@link #waveNumber} tracks which
@@ -3461,6 +3691,8 @@ class GamePanel extends JPanel implements Runnable {
         loadBunnyFrames();
         loadWitchSheet();
         loadWitchFx();
+        loadBossTeleportFx();
+        loadBossAttackFx();
         loadPowerUpFx();
         player.loadParryFrames(Main.SPRITE_DIR + "/ParryAsset.png", 8, 2);
     }
@@ -3577,6 +3809,7 @@ class GamePanel extends JPanel implements Runnable {
         sniperDef.projSpeed = 1150f;
         sniperDef.projDraw = 96;
         sniperDef.projFrameMs = 60;
+        sniperDef.forwardAnchored = true; // long tracer: keep it in front of the muzzle
         sniperDef.impactDraw = 110;
         sniperDef.impactFrameMs = 55;
         sliceGrid(Main.SPRITE_DIR + "/SniperAttackAsset.png", 4, 1,
@@ -3671,10 +3904,21 @@ class GamePanel extends JPanel implements Runnable {
         }
         float px = player.getX();
         float py = player.getY();
-        // Aim at the reticle's live target when present; otherwise fire along the survivor's
-        // facing so a stray E (with no marked enemy) still shoots sensibly ahead of them.
-        float tx = targetRef != null ? targetRef.getX() : px + facingDX() * 400f;
-        float ty = targetRef != null ? targetRef.getY() : py + facingDY() * 400f;
+        // Aim at the reticle's live target when present (boss or enemy); otherwise fire
+        // along the survivor's facing so a stray E (with no marked target) still shoots
+        // sensibly ahead of them.
+        float tx;
+        float ty;
+        if (targetBossLocked && bossActive && !bossDefeated) {
+            tx = (float) bossX;
+            ty = (float) bossY - bossBodyCenterOffset();
+        } else if (targetRef != null) {
+            tx = targetRef.getX();
+            ty = targetRef.getY();
+        } else {
+            tx = px + facingDX() * 400f;
+            ty = py + facingDY() * 400f;
+        }
         float dx = tx - px;
         float dy = ty - py;
         float len = (float) Math.sqrt(dx * dx + dy * dy);
@@ -3721,6 +3965,15 @@ class GamePanel extends JPanel implements Runnable {
             }
             s.x += s.vx * dt;
             s.y += s.vy * dt;
+
+            // The boss (not an Enemy) is hit-tested directly by proximity to its body centre.
+            if (bossActive && !bossDefeated
+                    && dist(s.x, s.y, (float) bossX, (float) bossY - bossBodyCenterOffset()) <= 110f) {
+                damageBoss(def.damage, s.x, s.y);
+                weaponImpacts.add(new WeaponFx(def, s.x, s.y));
+                it.remove();
+                continue;
+            }
 
             // Hit test: contact with the intended target, or any enemy within a small radius.
             Enemy hit = def.splash ? null : enemyAlongShot(s);
@@ -3807,6 +4060,35 @@ class GamePanel extends JPanel implements Runnable {
                 e.applyDamage(dmg, ex, ey);
             }
         }
+        // Missile splash also chunks the boss if it detonates near its body.
+        if (bossActive && !bossDefeated
+                && dist(ex, ey, (float) bossX, (float) bossY - bossBodyCenterOffset())
+                        <= def.splashRadius + 60f) {
+            damageBoss(def.damage, ex, ey);
+        }
+    }
+
+    /** Vertical offset (map px) from the boss's feet to its body centre (the hit point). */
+    private int bossBodyCenterOffset() {
+        return HARE_TARGET_MAP_H / 2;
+    }
+
+    /**
+     * Applies damage to the boss: decrements its 300 hp pool, flashes it red, and triggers
+     * the death fade (then field clear) at zero. Loop-thread only.
+     */
+    private void damageBoss(int amount, float sx, float sy) {
+        if (!bossActive || bossDefeated || amount <= 0) {
+            return;
+        }
+        bossHealth -= amount;
+        bossHitFlashMs = BOSS_HIT_FLASH_MS;
+        if (bossHealth <= 0) {
+            bossHealth = 0;
+            bossDefeated = true;
+            bossDeathClockMs = 0;
+        }
+        bossHealthRatio = Math.max(0f, bossHealth / (float) BOSS_MAX_HEALTH);
     }
 
     /** Advances the one-shot impact bursts and drops finished ones. */
@@ -3849,7 +4131,10 @@ class GamePanel extends JPanel implements Runnable {
             java.awt.geom.AffineTransform old = g2d.getTransform();
             g2d.translate(px, py);
             g2d.rotate(ang);
-            g2d.drawImage(img, (int) Math.round(-drawW / 2), (int) Math.round(-drawH / 2),
+            // Long tracers (sniper) are tail-anchored at the muzzle and run forward; short shots
+            // stay centred on the projectile point.
+            int drawX = def.forwardAnchored ? 0 : (int) Math.round(-drawW / 2);
+            g2d.drawImage(img, drawX, (int) Math.round(-drawH / 2),
                     (int) Math.round(drawW), (int) Math.round(drawH), null);
             g2d.setTransform(old);
         }
@@ -4204,6 +4489,14 @@ class GamePanel extends JPanel implements Runnable {
             targetX = finaleFocusX;
             targetY = finaleFocusY;
         }
+        // Wave Three boss: return to the wide play view (the finale's push-in has ended) while
+        // gently tracking the teleporting Harebinger, so the camera glides to each new perch
+        // instead of hard cutting. Only used when no finale beat is currently owning the camera.
+        if (bossActive && !finaleActive) {
+            targetZoom = 1.0;
+            targetX = bossX;
+            targetY = bossY;
+        }
         double k = 1.0 - Math.exp(-CAM_EASE_RATE * (deltaMillis / 1000.0));
         camZoom += (targetZoom - camZoom) * k;
         camX += (targetX - camX) * k;
@@ -4220,52 +4513,349 @@ class GamePanel extends JPanel implements Runnable {
                 witchRef.setFrozen(false);
             }
         }
-        // Advance the on-field Harebinger's idle animation clock while it is on screen.
+        // Advance the on-field Harebinger's idle animation + spawn-sequence clocks while it
+        // is on screen. The spawn clock drives the teleport burst, fade-in and shrink.
         if (hareSpawned) {
             hareAnimMillis += deltaMillis;
+            hareSpawnMillis += (long) deltaMillis;
+        }
+        // Count down the arrival hold; when the BossTeleport + fade-in + shrink finishes, run
+        // the parked beat (the Harebinger then speaks its line and the finale hands to Wave 3).
+        if (hareArriveHoldMillis > 0) {
+            hareArriveHoldMillis -= (long) deltaMillis;
+            if (hareArriveHoldMillis <= 0 && hareArriveNext != null) {
+                Runnable next = hareArriveNext;
+                hareArriveNext = null;
+                hareArriveHoldMillis = 0;
+                next.run();
+            }
         }
     }
 
     /**
-     * Draws the finale Harebinger in world space at its spawn point (tracks the camera). The
-     * hare sprite cells are 45x64 (taller than wide), so we scale by height and preserve the
-     * aspect ratio; the idle loop plays from the narrator bunny frames facing the survivor.
+     * Draws the finale Harebinger in world space at its spawn point (tracks the camera) and
+     * plays its one-shot arrival sequence, driven by {@link #hareSpawnMillis}:
+     * <ol>
+     *   <li>A {@link #HARE_TELEPORT_MS} BossTeleport burst (the hare stays hidden — the portal
+     *       is "opening").</li>
+     *   <li>Then over {@link #HARE_SPAWN_MS} the hare FADES IN while SHRINKING from its dramatic
+     *       intro height ({@link #HARE_MAP_H}) down to survivor scale
+     *       ({@link #HARE_TARGET_MAP_H}), settling there for the rest of Wave Three.</li>
+     * </ol>
+     * The burst is drawn after the hare so the light wraps its feet.
      */
     private void paintFinaleHare(Graphics2D g2d) {
-        if (bunnyIdleFrames.isEmpty() || enemySpawns.length == 0) {
+        if (bunnyIdleFrames.isEmpty()) {
             return;
         }
-        int[] spawn = enemySpawns[Math.min(hareSpawnIndex, enemySpawns.length - 1)];
-        BufferedImage frame = hareFacingRight
-                ? bunnyIdleFrames.get(0)
-                : bunnyIdleFrames.get(0);
-        int fi = (int) ((hareAnimMillis / BUNNY_FRAME_MS) % bunnyIdleFrames.size());
-        frame = bunnyIdleFrames.get(Math.min(fi, bunnyIdleFrames.size() - 1));
+        // The boss stands at (and teleports around) its world position; the finale seeds
+        // bossX/bossY to the spawn point so the value is always valid here.
         Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
         g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
                 RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
-        int drawH = (int) Math.round(HARE_MAP_H * scale);
+
+        // Phase timing. During the teleport burst the hare is invisible (alpha 0); it then
+        // fades in while shrinking to survivor scale.
+        float appear = Math.max(0f, (hareSpawnMillis - HARE_TELEPORT_MS) / (float) HARE_SPAWN_MS);
+        appear = Math.min(1f, appear);
+        float alpha = appear;
+        // While the boss is mid-teleport during Wave Three it is hidden and only the
+        // BossTeleport burst (drawn by drawBossTeleportBurst) is shown at its gliding spot.
+        if (bossTeleportMillis >= 0) {
+            alpha = 0f;
+        }
+        // On defeat the boss fades out over BOSS_DEATH_FADE_MS before being cleared.
+        if (bossDefeated) {
+            alpha *= Math.max(0f, 1f - (float) bossDeathClockMs / (float) BOSS_DEATH_FADE_MS);
+        }
+        // easeOut for the shrink so it snaps in tall then settles.
+        float eased = 1f - (1f - appear) * (1f - appear);
+        double mapH = HARE_MAP_H + (HARE_TARGET_MAP_H - HARE_MAP_H) * eased;
+        int drawH = Math.max(1, (int) Math.round(mapH * scale));
+
+        BufferedImage frame = bunnyIdleFrames.get(0);
+        int fi = (int) ((hareAnimMillis / BUNNY_FRAME_MS) % bunnyIdleFrames.size());
+        frame = bunnyIdleFrames.get(Math.min(fi, bunnyIdleFrames.size() - 1));
+        // Flash red while a hit is registering.
+        if (bossHitFlashMs > 0) {
+            frame = bossHitTint(frame);
+        }
         int drawW = Math.max(1, Math.round(drawH * (frame.getWidth() / (float) frame.getHeight())));
-        int sx = offsetX + (int) Math.round(spawn[0] * scale) - drawW / 2;
-        int sy = offsetY + (int) Math.round(spawn[1] * scale) - drawH;
-        if (hareFacingRight) {
-            java.awt.geom.AffineTransform old = g2d.getTransform();
-            g2d.translate(sx + drawW, sy);
-            g2d.scale(-1.0, 1.0);
-            g2d.drawImage(frame, 0, 0, drawW, drawH, null);
-            g2d.setTransform(old);
-        } else {
-            g2d.drawImage(frame, sx, sy, drawW, drawH, null);
+        int cx = offsetX + (int) Math.round(bossX * scale);
+        int groundY = offsetY + (int) Math.round(bossY * scale);
+        int sx = cx - drawW / 2;
+        int sy = groundY - drawH;
+        if (alpha > 0.001f) {
+            if (hareFacingRight) {
+                java.awt.geom.AffineTransform old = g2d.getTransform();
+                g2d.translate(sx + drawW, sy);
+                g2d.scale(-1.0, 1.0);
+                g2d.setComposite(java.awt.AlphaComposite.getInstance(
+                        java.awt.AlphaComposite.SRC_OVER, alpha));
+                g2d.drawImage(frame, 0, 0, drawW, drawH, null);
+                g2d.setTransform(old);
+                g2d.setComposite(java.awt.AlphaComposite.SrcOver);
+            } else {
+                java.awt.Composite oldc = g2d.getComposite();
+                g2d.setComposite(java.awt.AlphaComposite.getInstance(
+                        java.awt.AlphaComposite.SRC_OVER, alpha));
+                g2d.drawImage(frame, sx, sy, drawW, drawH, null);
+                g2d.setComposite(oldc);
+            }
+        }
+
+        // BossTeleport burst: play once across the whole arrival window, anchored at the feet.
+        if (!bossTeleportFrames.isEmpty() && hareSpawnMillis < (HARE_TELEPORT_MS + HARE_SPAWN_MS)) {
+            long t = Math.min(hareSpawnMillis, HARE_TELEPORT_MS + HARE_SPAWN_MS - 1);
+            int frameIdx = (int) ((t / BOSS_TELEPORT_FRAME_MS) % bossTeleportFrames.size());
+            BufferedImage bf = bossTeleportFrames.get(Math.min(frameIdx, bossTeleportFrames.size() - 1));
+            int bh = (int) Math.round((HARE_TARGET_MAP_H * 1.15) * scale);
+            int bw = Math.max(1, (int) Math.round(bh * (bossTeleportAspect > 0f ? bossTeleportAspect : 1f)));
+            int bx = cx - bw / 2;
+            int by = groundY - bh;
+            g2d.drawImage(bf, bx, by, bw, bh, null);
         }
         if (prev != null) {
             g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
         }
     }
 
-    /** On-field height (map px) of the finale Harebinger sprite. */
+    /**
+     * Red hit-flash tint of a bunny frame (same colour-matrix approach as the zombies'
+     * hurt state): boosts red, suppresses the other channels. Cached per-frame so the
+     * 150 ms flash doesn't re-filter every paint.
+     */
+    private final java.util.IdentityHashMap<BufferedImage, BufferedImage> bossHitTintCache =
+            new java.util.IdentityHashMap<>();
+    private BufferedImage bossHitTint(BufferedImage src) {
+        BufferedImage cached = bossHitTintCache.get(src);
+        if (cached != null) {
+            return cached;
+        }
+        int w = src.getWidth();
+        int h = src.getHeight();
+        BufferedImage out = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                int argb = src.getRGB(x, y);
+                int a = (argb >>> 24) & 0xFF;
+                if (a == 0) {
+                    out.setRGB(x, y, 0);
+                    continue;
+                }
+                int r = (argb >>> 16) & 0xFF;
+                int gr = (argb >>> 8) & 0xFF;
+                int b = argb & 0xFF;
+                // Brighten the red channel and crush green/blue (like the zombie hurt tint).
+                int lum = (r + gr + b) / 3;
+                int nr = Math.min(255, 170 + lum / 2);
+                int ng = lum / 4;
+                int nb = lum / 4;
+                out.setRGB(x, y, (a << 24) | (nr << 16) | (ng << 8) | nb);
+            }
+        }
+        bossHitTintCache.put(src, out);
+        return out;
+    }
+
+    /** On-field height (map px) of the finale Harebinger sprite at its dramatic intro size. */
     private static final int HARE_MAP_H = 260;
+    /**
+     * The hare's settled on-field height (map px) — "survivor scale". The scientist sprite
+     * is a 48px cell drawn at {@code RENDER_SCALE} (≈212 map px), so after the spawn the
+     * Harebinger shrinks down to roughly the survivor's size rather than towering over them.
+     */
+    private static final int HARE_TARGET_MAP_H = 212;
+    /** One-shot BossTeleport burst length and per-frame timing (map px independent). */
+    private static final int HARE_TELEPORT_MS = 780;
+    private static final int BOSS_TELEPORT_FRAME_MS = 52;
+    /** Fade-in + shrink duration after the teleport burst. */
+    private static final int HARE_SPAWN_MS = 900;
+    /** Milliseconds since the Harebinger began its spawn sequence (teleport → fade → shrink). */
+    private long hareSpawnMillis = 0;
+    /**
+     * Count-down (ms) before the Harebinger speaks its arrival line, so the BossTeleport burst
+     * + fade-in + shrink finish before the camera holds on it to talk. While > 0 the finale is
+     * parked on {@link #hareArriveNext}, which runs when it reaches 0. Loop-thread only.
+     */
+    private long hareArriveHoldMillis = 0;
+    private Runnable hareArriveNext = null;
+
+    /**
+     * Wave Three boss health bar. Instead of a countdown timer, the Harebinger wave shows a
+     * long, top-centred health bar that FADES IN once the "Wave Three" banner has cleared,
+     * with "The Harebinger" printed underneath it. {@link #bossBarActive} stays true for the
+     * whole wave; {@link #bossBarMillis} is the fade-in clock (the reveal begins after
+     * {@link #WAVE_BANNER_MS}) and {@link #bossHealthRatio} is the fill fraction (1.0 while the
+     * Harebinger is un-damaged). All loop-thread only; drawn in {@link #paintBossHealthBar}.
+     */
+    private boolean bossBarActive = false;
+    private long bossBarMillis = 0;
+    private float bossHealthRatio = 1f;
+    /** Fade-in duration of the boss bar (ms) and the delay before it starts (the banner). */
+    private static final int BOSS_BAR_FADE_MS = 900;
+    /** Horizontal insets + height of the stretched boss bar. */
+    private static final int BOSS_BAR_SIDE_MARGIN = 60;
+    private static final int BOSS_BAR_TOP = 34;
+    private static final int BOSS_BAR_MAX_W = 820;
+    private static final int BOSS_BAR_CELL = 3; // title pixel-text cell size
+
+    /**
+     * Draws the Wave Three boss health bar: a wide, centred bar near the top of the screen
+     * that fades in (and a touch downward) after the wave banner, with "THE HAREBINGER"
+     * centred beneath it. Mirrors the player HUD bar's three-layer compositing (track /
+     * red fill clipped to {@link #bossHealthRatio} / frame), stretched to length.
+     */
+    private void paintBossHealthBar(Graphics2D g2d, int panelW) {
+        if (!bossBarActive || barUnder == null || barFill == null || barOver == null) {
+            return;
+        }
+        // The reveal waits for the wave banner to clear, then eases in over BOSS_BAR_FADE_MS.
+        float a = Math.max(0f, (bossBarMillis - WAVE_BANNER_MS) / (float) BOSS_BAR_FADE_MS);
+        a = Math.min(1f, a);
+        if (a <= 0.001f) {
+            return;
+        }
+        // Slide down slightly as it fades in for a little polish.
+        int slide = Math.round((1f - a) * 14);
+        // Stretched length: as wide as the panel allows within the margins, capped.
+        int trackW = Math.min(BOSS_BAR_MAX_W, panelW - 2 * BOSS_BAR_SIDE_MARGIN);
+        int trackH = Math.round(barUnder.getHeight()
+                * ((float) trackW / (float) barUnder.getWidth()) * 0.5f);
+        if (trackH < 12) {
+            trackH = 12;
+        }
+        int barX = (panelW - trackW) / 2;
+        int barY = BOSS_BAR_TOP + slide;
+
+        final float insetRatioX = (barUnder.getWidth() - barFill.getWidth())
+                / (2f * barUnder.getWidth());
+        final float insetRatioY = (barUnder.getHeight() - barFill.getHeight())
+                / (2f * barUnder.getHeight());
+        final int inset = Math.round(trackW * insetRatioX);
+        final int insetY = Math.round(trackH * insetRatioY);
+        final int fillFullW = trackW - 2 * inset;
+        final int fillH = trackH - 2 * insetY;
+
+        Object prevInterp = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        java.awt.Composite oldc = g2d.getComposite();
+        g2d.setComposite(java.awt.AlphaComposite.getInstance(
+                java.awt.AlphaComposite.SRC_OVER, a));
+
+        // Empty track (solid black).
+        java.awt.Color prevBg = g2d.getColor();
+        g2d.setColor(java.awt.Color.BLACK);
+        g2d.fillRect(barX, barY, trackW, trackH);
+        g2d.setColor(prevBg);
+
+        // Red fill clipped to the boss health ratio.
+        float ratio = Math.max(0f, Math.min(1f, bossHealthRatio));
+        int fillW = Math.round(fillFullW * ratio);
+        if (fillW > 0) {
+            java.awt.Shape oldClip = g2d.getClip();
+            g2d.clip(new java.awt.Rectangle(barX + inset, barY + insetY, fillW, fillH));
+            g2d.drawImage(barFill, barX + inset, barY + insetY, fillFullW, fillH, null);
+            g2d.setClip(oldClip);
+        }
+
+        // Frame on top.
+        g2d.drawImage(barOver, barX, barY, trackW, trackH, null);
+
+        // "THE HAREBINGER" centred beneath the bar.
+        int cell = BOSS_BAR_CELL;
+        int charAdv = 6 * cell;
+        String title = "THE HAREBINGER";
+        int titleW = title.length() * charAdv - cell;
+        java.awt.Color titleCol = new java.awt.Color(220, 60, 60, (int) (255 * a));
+        drawPixelText(g2d, title, barX + (trackW - titleW) / 2, barY + trackH + 8,
+                cell, titleCol, 0, false, 0, 0);
+
+        g2d.setComposite(oldc);
+        if (prevInterp != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prevInterp);
+        }
+    }
     /** True once the hare is on the field, to face it toward the survivor; set per beat. */
     private boolean hareFacingRight = false;
+    /** Frames of the BossTeleport burst (BossTeleportAsset.png, 5x3 grid of 64x64). */
+    private final java.util.List<BufferedImage> bossTeleportFrames = new java.util.ArrayList<>();
+    private float bossTeleportAspect = 1f;
+    private void loadBossTeleportFx() {
+        float[] a = new float[1];
+        sliceGrid(Main.SPRITE_DIR + "/BossTeleportAsset.png", 5, 3,
+                bossTeleportFrames, a, "Boss teleport");
+        if (a[0] > 0f) {
+            bossTeleportAspect = a[0];
+        }
+    }
+
+    /**
+     * Loads the Wave Three boss attack FX strips:
+     * <ul>
+     *   <li>AttackIndicatorBoss.png (4x1) — the claw telegraph marker.</li>
+     *   <li>BossAttack.png (6x1) — the claw swing arm strip (drawn rotated from the boss).</li>
+     *   <li>BossAttackImpact.png (8x1) — the impact burst when the claw connects.</li>
+     *   <li>MeteorTarget.png (8x1) — the meteor target marker.</li>
+     *   <li>MeteorAttack.png (8x4 = 32 frames) — the falling meteor.</li>
+     *   <li>PowerUpIntroAsset.png (8x2 = 16 frames) — the power-up spawn intro burst.</li>
+     * </ul>
+     */
+    private void loadBossAttackFx() {
+        float[] a = new float[1];
+        sliceGrid(Main.SPRITE_DIR + "/AttackIndicatorBoss.png", 4, 1,
+                bossClawIndicatorFrames, a, "Boss claw indicator");
+        if (a[0] > 0f) {
+            bossClawIndicatorAspect = a[0];
+        }
+        a = new float[1];
+        sliceGrid(Main.SPRITE_DIR + "/BossAttack.png", 6, 1,
+                bossClawFrames, a, "Boss claw swing");
+        if (a[0] > 0f) {
+            bossClawAspect = a[0];
+        }
+        a = new float[1];
+        sliceGrid(Main.SPRITE_DIR + "/BossAttackImpact.png", 8, 1,
+                bossClawImpactFrames, a, "Boss claw impact");
+        if (a[0] > 0f) {
+            bossClawImpactAspect = a[0];
+        }
+        a = new float[1];
+        sliceGrid(Main.SPRITE_DIR + "/MeteorTarget.png", 8, 1,
+                bossMeteorTargetFrames, a, "Boss meteor target");
+        if (a[0] > 0f) {
+            bossMeteorTargetAspect = a[0];
+        }
+        a = new float[1];
+        sliceGrid(Main.SPRITE_DIR + "/MeteorAttack.png", 8, 4,
+                bossMeteorFrames, a, "Boss meteor fall");
+        if (a[0] > 0f) {
+            bossMeteorAspect = a[0];
+        }
+        a = new float[1];
+        sliceGrid(Main.SPRITE_DIR + "/PowerUpIntroAsset.png", 8, 2,
+                powerUpIntroFrames, a, "PowerUp intro");
+        if (a[0] > 0f) {
+            powerUpIntroAspect = a[0];
+        }
+    }
+
+    /** Boss claw telegraph frames (AttackIndicatorBoss.png, 4x1). */
+    private final java.util.List<BufferedImage> bossClawIndicatorFrames = new java.util.ArrayList<>();
+    private float bossClawIndicatorAspect = 1f;
+    /** Boss claw swing arm frames (BossAttack.png, 6x1), drawn rotated from the boss. */
+    private final java.util.List<BufferedImage> bossClawFrames = new java.util.ArrayList<>();
+    private float bossClawAspect = 2.125f;
+    /** Boss claw impact burst frames (BossAttackImpact.png, 8x1). */
+    private final java.util.List<BufferedImage> bossClawImpactFrames = new java.util.ArrayList<>();
+    private float bossClawImpactAspect = 0.53f;
+    /** Meteor target marker frames (MeteorTarget.png, 8x1). */
+    private final java.util.List<BufferedImage> bossMeteorTargetFrames = new java.util.ArrayList<>();
+    private float bossMeteorTargetAspect = 0.5f;
+    /** Meteor fall frames (MeteorAttack.png, 8x4). */
+    private final java.util.List<BufferedImage> bossMeteorFrames = new java.util.ArrayList<>();
+    private float bossMeteorAspect = 1f;
 
     /**
      * Advances the Wave One title-card clock and drives the world screen-shake. The
@@ -4475,6 +5065,8 @@ class GamePanel extends JPanel implements Runnable {
                     resolveMelee();
                     resolveBlock();
                     updateWitch(deltaMillis);
+                    // Wave Three boss combat: teleport/taunt + attack cadence and its projectiles.
+                    updateBossCombat(deltaMillis);
                     // Accepted-weapon firing: E shoots the wielded weapon at the marked target.
                     updateWeaponFiring(deltaMillis);
                     updateWeaponShots(deltaMillis);
@@ -4482,6 +5074,8 @@ class GamePanel extends JPanel implements Runnable {
                     updateCoins(deltaMillis);
                     updateWaveSpawns(deltaMillis);
                     updateHealthSparkle(deltaMillis);
+                    // Wave Three: a power-up intro bursts in on a 12 s cadence.
+                    tickPowerUpIntroSpawner(deltaMillis);
                 }
                 // The power-up weapon-choice flow runs on its OWN clock: it drives the
                 // collect fly-to-player, the centered reveal, and the Accept/Deny prompt,
@@ -4600,6 +5194,50 @@ class GamePanel extends JPanel implements Runnable {
     }
 
     /**
+     * Wave Three spawner: every {@link #POWERUP_INTRO_INTERVAL_MS} a power-up intro burst
+     * ({@code PowerUpIntroAsset}) plays at a random in-arena spot kept away from the boss and
+     * the survivor; once the burst finishes the landed pickup becomes a normal collectible.
+     * Stops spawning while enough power-ups are already on the ground.
+     */
+    private void tickPowerUpIntroSpawner(long deltaMillis) {
+        if (!bossActive || powerUpStage != PowerUpStage.NONE || powerUpIntroFrames.isEmpty()) {
+            return;
+        }
+        powerUpIntroClockMs += deltaMillis;
+        if (powerUpIntroClockMs < POWERUP_INTRO_INTERVAL_MS) {
+            return;
+        }
+        powerUpIntroClockMs = 0;
+        int live = 0;
+        for (PowerUpPickup pu : powerUps) {
+            if (pu.state != PowerUpPickup.DONE) {
+                live++;
+            }
+        }
+        if (live >= POWERUP_MAX_LIVE) {
+            return;
+        }
+        float px = player != null ? player.getX() : 0f;
+        float py = player != null ? player.getY() : 0f;
+        float bx = (float) bossX;
+        float by = (float) bossY - bossBodyCenterOffset();
+        float[] chosen = null;
+        for (int attempt = 0; attempt < 12; attempt++) {
+            float[] cand = bossRandomInArena(140f);
+            chosen = cand; // fall back to the last roll if none are far enough
+            if (dist(cand[0], cand[1], bx, by) >= POWERUP_SPAWN_MIN_BOSS_DIST
+                    && dist(cand[0], cand[1], px, py) >= 120f) {
+                break;
+            }
+        }
+        PowerUpPickup pu = new PowerUpPickup(chosen[0], chosen[1]);
+        pu.state = PowerUpPickup.INTRO;
+        pu.animClock = 0;
+        pu.frame = 0;
+        powerUps.add(pu);
+    }
+
+    /**
      * Drives the power-up weapon-choice flow on its own clock (independent of the main
      * world update, which is gated off while {@link #powerUpStage} is not {@code NONE}).
      *
@@ -4648,6 +5286,25 @@ class GamePanel extends JPanel implements Runnable {
         // collect only when no flow is already running).
         if (powerUpStage == PowerUpStage.NONE) {
             for (PowerUpPickup pu : powerUps) {
+                if (pu.state == PowerUpPickup.INTRO) {
+                    // Play the 16-frame PowerUpIntroAsset, then convert to a normal pickup.
+                    pu.animClock += dt;
+                    if (powerUpIntroFrames.isEmpty()) {
+                        pu.state = PowerUpPickup.IDLE;
+                        pu.frame = 0;
+                        pu.animClock = 0;
+                    } else {
+                        pu.frame = (int) ((pu.animClock / POWERUP_INTRO_FRAME_MS)
+                                % powerUpIntroFrames.size());
+                        if (pu.animClock
+                                >= powerUpIntroFrames.size() * (long) POWERUP_INTRO_FRAME_MS) {
+                            pu.state = PowerUpPickup.IDLE;
+                            pu.frame = 0;
+                            pu.animClock = 0;
+                        }
+                    }
+                    continue;
+                }
                 if (pu.state != PowerUpPickup.IDLE) {
                     continue;
                 }
@@ -4765,6 +5422,7 @@ class GamePanel extends JPanel implements Runnable {
         targetFadeMs = 0;
         targetPlaced = false;
         targetRef = null;
+        targetBossLocked = false;
         targetOnClock = 0;
         targetTravelClock = 0;
         targetClickPending = false;
@@ -4784,6 +5442,7 @@ class GamePanel extends JPanel implements Runnable {
         targetFadeMs = 0;
         targetPlaced = false;
         targetRef = null;
+        targetBossLocked = false;
         targetOnClock = 0;
         targetTravelClock = 0;
         targetClickPending = false;
@@ -4834,6 +5493,26 @@ class GamePanel extends JPanel implements Runnable {
         targetAnimClock = 0;
     }
 
+    /** True while the boss (Wave Three finale hare) is on the field and alive. */
+    private boolean bossLive() {
+        return bossActive && !bossDefeated;
+    }
+
+    /**
+     * Locks the reticle onto the boss instead of an enemy: the reticle eases toward the
+     * boss's body centre and follows it (the boss stands still at the door anyway).
+     */
+    private void lockBossTarget() {
+        targetRef = null;
+        targetBossLocked = true;
+        // Glide from wherever the reticle currently is to the boss.
+        targetFromX = targetCurX;
+        targetFromY = targetCurY;
+        targetTravelClock = 0;
+        targetAnimClock = 0;
+        targetPlaced = true;
+    }
+
     /**
      * Every frame, advance the reticle: pick the initial enemy if not yet placed, consume a
      * click re-target, ease toward the live target, tick the frame clock, and handle the
@@ -4850,6 +5529,7 @@ class GamePanel extends JPanel implements Runnable {
                     targetFadeMs = 0;
                     targetFading = false;
                     targetRef = null;
+                    targetBossLocked = false;
                 }
             }
             targetClickPending = false; // stale click while no buff
@@ -4858,7 +5538,13 @@ class GamePanel extends JPanel implements Runnable {
         targetOnClock += dt;
         // Once activated, pick the first enemy if we haven't placed the reticle yet.
         if (!targetPlaced) {
-            pickInitialTarget();
+            if (bossLive()) {
+                // Wave Three: the Harebinger IS the target — auto-mark it on activation.
+                lockBossTarget();
+                targetPlaced = true;
+            } else {
+                pickInitialTarget();
+            }
         }
         // Consume a pending click re-target: hit-test against every live enemy and, on a hit,
         // glide the reticle there (replaying frames 1-4 via the travel clock reset).
@@ -4868,10 +5554,15 @@ class GamePanel extends JPanel implements Runnable {
             Enemy hit = enemyAtMapPoint(targetClickX, targetClickY);
             if (hit != null) {
                 setTargetLock(hit);
+            } else if (bossLive()
+                    && dist(targetClickX, targetClickY, (float) bossX,
+                            (float) bossY - bossBodyCenterOffset()) <= 130f) {
+                // Clicked the Harebinger instead: lock the reticle onto the boss body.
+                lockBossTarget();
             }
-            // If no enemy was clicked, the reticle simply stays on its current target (or
-            // its last known position if the previous target died), which matches "click an
-            // enemy" semantics — a miss is a no-op.
+            // If neither an enemy nor the boss was clicked, the reticle simply stays on its
+            // current target (or its last known position if the previous target died), which
+            // matches "click a target" semantics — a miss is a no-op.
         }
         // Advance the (re)lock glide clock; the reticle draws at an eased position between
         // (targetFromX, targetFromY) and the live target position during that window.
@@ -4892,9 +5583,22 @@ class GamePanel extends JPanel implements Runnable {
                 targetCurX = targetFromX + (targetRef.getX() - targetFromX) * t;
                 targetCurY = targetFromY + (targetRef.getY() - targetFromY) * t;
             }
+        } else if (targetBossLocked && bossLive()) {
+            // Riding the boss: it stands still, so the reticle settles on its body centre.
+            float bx = (float) bossX;
+            float by = (float) bossY - bossBodyCenterOffset();
+            if (targetTravelClock >= TARGET_TRAVEL_MS) {
+                targetCurX = bx;
+                targetCurY = by;
+            } else {
+                float t = easeOut(clamp01(targetTravelClock / (float) TARGET_TRAVEL_MS));
+                targetCurX = targetFromX + (bx - targetFromX) * t;
+                targetCurY = targetFromY + (by - targetFromY) * t;
+            }
         } else {
             // Target vanished: keep the reticle where it last was; the player must re-click.
             targetRef = null;
+            targetBossLocked = false;
         }
         // Advance the looping 1-2-3-4 reticle clock (this keeps running so the mark never
         // freezes; each (re)lock restarts it from frame 1 via setTargetLock).
@@ -4952,7 +5656,7 @@ class GamePanel extends JPanel implements Runnable {
         }
         // Don't strand a reticle on the spawn point before any enemy has actually been marked
         // (e.g. the field was empty at accept and the player has not clicked one yet).
-        if (targetRef == null && !targetFading) {
+        if (targetRef == null && !targetBossLocked && !targetFading) {
             return;
         }
         if (targetFrames.isEmpty()) {
@@ -4963,14 +5667,18 @@ class GamePanel extends JPanel implements Runnable {
         // clock runs forever; each (re)lock rewinds it to frame 1 so the sequence replays).
         int frame = (int) ((targetAnimClock / (long) TARGET_FRAME_MS) % n);
         BufferedImage img = targetFrames.get(frame);
-        // Size relative to the currently locked enemy's sprite (falls back to a fixed 64).
+        // Size relative to the currently locked target's sprite. For a boss lock the reticle
+        // is already anchored at the body centre, so size it against the hare and skip the
+        // head lift (targetCurY tracks the body centre, not the feet).
         float enemyPx = targetRef != null ? targetRef.getSpriteDrawSize() : 64f;
-        float baseMapPx = enemyPx * TARGET_DRAW_FRAC;
+        float baseMapPx = targetRef != null
+                ? enemyPx * TARGET_DRAW_FRAC
+                : HARE_TARGET_MAP_H * 0.45f;
         int drawH = Math.max(1, (int) Math.round(baseMapPx * scale));
         int drawW = Math.max(1, (int) Math.round(drawH * (targetAspect > 0f ? targetAspect : 1f)));
         // Anchor the mark over the enemy's head/face: lift it above the sprite centre by a
         // fraction of the enemy's own size (in map px) so it reads as sitting on the face.
-        float headLiftMapPx = enemyPx * TARGET_HEAD_LIFT_FRAC;
+        float headLiftMapPx = targetRef != null ? enemyPx * TARGET_HEAD_LIFT_FRAC : 0f;
         int cx = offsetX + (int) Math.round(targetCurX * scale);
         int cy = offsetY + (int) Math.round((targetCurY - headLiftMapPx) * scale);
         int sx = cx - drawW / 2;
@@ -5072,7 +5780,9 @@ class GamePanel extends JPanel implements Runnable {
      * survivor. No-op when there is nothing on the field.
      */
     private void drawPowerUps(Graphics2D g2d) {
-        if (powerUps.isEmpty() || (powerUpIdle.isEmpty() && powerUpCollect.isEmpty())) {
+        if (powerUps.isEmpty()
+                || (powerUpIdle.isEmpty() && powerUpCollect.isEmpty()
+                        && powerUpIntroFrames.isEmpty())) {
             return;
         }
         Object prevInterp = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
@@ -5080,6 +5790,20 @@ class GamePanel extends JPanel implements Runnable {
                 RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
         int size = Math.max(1, (int) Math.round(POWERUP_DRAW_SIZE * scale));
         for (PowerUpPickup pu : powerUps) {
+            if (pu.state == PowerUpPickup.INTRO) {
+                if (powerUpIntroFrames.isEmpty()) {
+                    continue;
+                }
+                BufferedImage intro = powerUpIntroFrames.get(
+                        Math.min(pu.frame, powerUpIntroFrames.size() - 1));
+                int ih = Math.max(1, (int) Math.round(POWERUP_INTRO_DRAW * scale));
+                float introAspect = powerUpIntroAspect > 0f ? powerUpIntroAspect : 1f;
+                int iw = Math.max(1, (int) Math.round(ih * introAspect));
+                int isx = offsetX + (int) Math.round(pu.x * scale);
+                int isy = offsetY + (int) Math.round(pu.y * scale);
+                g2d.drawImage(intro, isx - iw / 2, isy - ih / 2, iw, ih, null);
+                continue;
+            }
             java.util.List<BufferedImage> frames =
                     pu.state == PowerUpPickup.COLLECT ? powerUpCollect : powerUpIdle;
             if (frames.isEmpty()) {
@@ -5123,6 +5847,20 @@ class GamePanel extends JPanel implements Runnable {
         }
         for (Enemy enemy : extraEnemies) {
             applyMeleeTo(enemy);
+        }
+        // Wave Three: the swing also connects with the Harebinger when it stands in the
+        // facing cone (the boss is bigger, so it gets a slightly longer reach than zombies).
+        if (bossLive()) {
+            float dx = (float) bossX - player.getX();
+            float dy = ((float) bossY - bossBodyCenterOffset()) - player.getY();
+            float d = (float) Math.sqrt(dx * dx + dy * dy);
+            if (d <= MELEE_RANGE + 80f && isInFront(dx, dy, player.getFacing())) {
+                damageBoss(BOSS_MELEE_DAMAGE, player.getX(), player.getY());
+                if (currentWeapon != null) {
+                    weaponImpacts.add(new WeaponFx(currentWeapon,
+                            (float) bossX, (float) bossY - bossBodyCenterOffset()));
+                }
+            }
         }
     }
 
@@ -5253,6 +5991,627 @@ class GamePanel extends JPanel implements Runnable {
         updateWitchProjectiles(deltaMillis);
         updateExtraEnemies(deltaMillis);
         updateWitchFx(deltaMillis);
+    }
+
+    // ===================== Wave Three boss-combat tick + attacks =====================
+
+    /**
+     * Drives the live Harebinger during Wave Three. Two independent clocks run off the world
+     * delta: a 20 s teleport cycle (the boss blinks to a random in-arena point and taunts, then
+     * performs the next attack in its missiles → summon-witch → beam rotation) and a 15 s cycle
+     * that drops an extra witch onto the field. In-flight missiles and beams are advanced here too.
+     *
+     * <p>The world keeps ticking during scripted dialogue (the taunt), so the boss stays live and
+     * dangerous while it talks. New taunts are suppressed while a dialogue is already on screen.
+     */
+    private void updateBossCombat(long deltaMillis) {
+        if (!bossActive) {
+            return;
+        }
+        // Death fade: once defeated, the boss fades out and is cleared from the field.
+        if (bossDefeated) {
+            bossDeathClockMs += deltaMillis;
+            if (bossDeathClockMs >= BOSS_DEATH_FADE_MS) {
+                bossActive = false;
+                bossBarActive = false;
+                hareSpawned = false;
+                bossMissiles.clear();
+                bossBeams.clear();
+                bossClawPhase = BossClawPhase.IDLE;
+                bossMeteorPhase = BossMeteorPhase.IDLE;
+                bossClawImpactMs = -1;
+                bossMeteorShakeMs = 0;
+                shakeX = 0;
+                shakeY = 0;
+                if (targetBossLocked) {
+                    targetBossLocked = false;
+                    targetRef = null;
+                }
+            }
+            return;
+        }
+        bossWaveElapsedMs += deltaMillis;
+        // Kite the player (hold a stand-off band) and always face them.
+        updateBossMove(deltaMillis);
+        // 15 s claw (melee) cadence: telegraph → swing.
+        updateBossClaw(deltaMillis);
+        // 20 s meteor cadence: target marker → falling meteor + screen shake.
+        updateBossMeteor(deltaMillis);
+        // Witch-summon cadence, gated behind BOSS_WITCH_GATE_MS (30 s) into the wave.
+        bossWitchClockMs += deltaMillis;
+        if (bossWitchClockMs >= BOSS_WITCH_INTERVAL_MS) {
+            bossWitchClockMs = 0;
+            if (bossWaveElapsedMs >= BOSS_WITCH_GATE_MS) {
+                bossSummonWitch();
+            }
+        }
+        // Hit-flash countdown.
+        if (bossHitFlashMs > 0) {
+            bossHitFlashMs -= (int) deltaMillis;
+            if (bossHitFlashMs < 0) {
+                bossHitFlashMs = 0;
+            }
+        }
+        updateBossMissiles(deltaMillis);
+        updateBossBeams(deltaMillis);
+    }
+
+    /**
+     * The boss's 15 s melee attack. The boss holds a spot in front of the door, so the
+     * claw is a fixed-arc sweep toward where the player WAS when the telegraph started:
+     * IDLE (15 s) → INDICATOR (AttackIndicatorBoss at the strike point, so the player
+     * knows to move) → SWING (BossAttack strip rotated from the boss's body toward the
+     * strike point); if the player is still there when the swing ends they take
+     * a-quarter-health and the BossAttackImpact burst plays at the strike point.
+     */
+    /**
+     * Boss locomotion: backs away while the player closes inside {@link #BOSS_MIN_DIST},
+     * re-engages when the gap exceeds {@link #BOSS_LEASH}, and faces the player at all
+     * times (the bunny idle art reads as facing left, so it is mirrored when the survivor
+     * is on the boss's right). Position is clamped to the arena.
+     */
+    private void updateBossMove(long deltaMillis) {
+        if (player == null || player.isDead()) {
+            return;
+        }
+        hareFacingRight = player.getX() > bossX;
+        float dx = (float) bossX - player.getX();
+        float dy = (float) bossY - player.getY();
+        float dist = (float) Math.sqrt(dx * dx + dy * dy);
+        if (dist < 1e-3f) {
+            return;
+        }
+        float step = BOSS_MOVE_SPEED * (deltaMillis / 1000f);
+        if (dist < BOSS_MIN_DIST) {
+            // Retreat: run directly away from the player.
+            bossX += (dx / dist) * step;
+            bossY += (dy / dist) * step;
+        } else if (dist > BOSS_LEASH) {
+            // Push back in toward the player.
+            bossX -= (dx / dist) * step;
+            bossY -= (dy / dist) * step;
+        }
+        float[] c = { (float) bossX, (float) bossY };
+        Arena.clamp(c, 140f);
+        bossX = c[0];
+        bossY = c[1];
+    }
+
+    private void updateBossClaw(long deltaMillis) {
+        switch (bossClawPhase) {
+            case IDLE:
+                bossMeleeClockMs += deltaMillis;
+                if (bossMeleeClockMs >= BOSS_CLAW_INTERVAL_MS) {
+                    bossMeleeClockMs = 0;
+                    // Lock the strike point to the player's current position.
+                    bossClawStrikeX = player != null ? player.getX() : (float) bossX;
+                    bossClawStrikeY = player != null ? player.getY() : (float) bossY;
+                    bossClawPhase = BossClawPhase.INDICATOR;
+                    bossClawPhaseMs = 0;
+                }
+                break;
+            case INDICATOR:
+                bossClawPhaseMs += deltaMillis;
+                if (bossClawPhaseMs >= BOSS_CLAW_INDICATOR_MS) {
+                    bossClawPhase = BossClawPhase.SWING;
+                    bossClawPhaseMs = 0;
+                }
+                break;
+            case SWING:
+                bossClawPhaseMs += deltaMillis;
+                if (bossClawPhaseMs >= BOSS_CLAW_SWING_MS) {
+                    // The blow lands: connect if the player never moved out of the arc.
+                    if (player != null && !player.isDead()
+                            && dist(player.getX(), player.getY(),
+                                    bossClawStrikeX, bossClawStrikeY) <= BOSS_CLAW_HIT_RADIUS) {
+                        player.takeDamage(BOSS_MELEE_DAMAGE_TO_PLAYER);
+                        bossClawImpactMs = 0;
+                        bossClawImpactX = bossClawStrikeX;
+                        bossClawImpactY = bossClawStrikeY;
+                    }
+                    bossClawPhase = BossClawPhase.IDLE;
+                    bossClawPhaseMs = 0;
+                }
+                break;
+        }
+        // One-shot impact burst clock.
+        if (bossClawImpactMs >= 0) {
+            bossClawImpactMs += deltaMillis;
+            if (bossClawImpactMs >= bossClawImpactFrames.size() * (long) BOSS_CLAW_IMPACT_FRAME_MS) {
+                bossClawImpactMs = -1;
+            }
+        }
+    }
+
+    /**
+     * The boss's 20 s meteor attack: IDLE (20 s) → TARGET (MeteorTarget marker loops at a
+     * point near where the player stood) → FALL (MeteorAttack 32-frame fall); on impact the
+     * survivor takes a-quarter-health if inside the blast radius and the screen shakes.
+     */
+    private void updateBossMeteor(long deltaMillis) {
+        switch (bossMeteorPhase) {
+            case IDLE:
+                bossMeteorClockMs += deltaMillis;
+                if (bossMeteorClockMs >= BOSS_METEOR_INTERVAL_MS) {
+                    bossMeteorClockMs = 0;
+                    // Aim at a point near the player's current position.
+                    float px = player != null ? player.getX() : (float) bossX;
+                    float py = player != null ? player.getY() : (float) bossY;
+                    double ang = bossRandom.nextDouble() * Math.PI * 2;
+                    double rad = 120 + bossRandom.nextDouble() * 160;
+                    float tx = (float) (px + Math.cos(ang) * rad);
+                    float ty = (float) (py + Math.sin(ang) * rad);
+                    float[] clamped = { tx, ty };
+                    Arena.clamp(clamped, 100f);
+                    bossMeteorX = clamped[0];
+                    bossMeteorY = clamped[1];
+                    bossMeteorPhase = BossMeteorPhase.TARGET;
+                    bossMeteorPhaseMs = 0;
+                }
+                break;
+            case TARGET:
+                bossMeteorPhaseMs += deltaMillis;
+                if (bossMeteorPhaseMs >= BOSS_METEOR_TARGET_MS) {
+                    bossMeteorPhase = BossMeteorPhase.FALL;
+                    bossMeteorPhaseMs = 0;
+                }
+                break;
+            case FALL:
+                bossMeteorPhaseMs += deltaMillis;
+                if (bossMeteorPhaseMs >= BOSS_METEOR_FALL_MS) {
+                    // Impact.
+                    if (player != null && !player.isDead()
+                            && dist(player.getX(), player.getY(),
+                                    bossMeteorX, bossMeteorY) <= BOSS_METEOR_RADIUS) {
+                        player.takeDamage(BOSS_METEOR_DAMAGE);
+                    }
+                    bossMeteorPhase = BossMeteorPhase.IDLE;
+                    bossMeteorPhaseMs = 0;
+                    bossMeteorShakeMs = BOSS_METEOR_SHAKE_MS;
+                }
+                break;
+        }
+        // Screen shake after the meteor lands: decaying incommensurate-sine rattle that
+        // writes the shared shakeX/shakeY (the wave-3 banner has cleared long before 20 s).
+        if (bossMeteorShakeMs > 0) {
+            bossMeteorShakeMs -= deltaMillis;
+            if (bossMeteorShakeMs < 0) {
+                bossMeteorShakeMs = 0;
+            }
+            bossShakeClockMs += deltaMillis;
+            float amp = 18f * (bossMeteorShakeMs / (float) BOSS_METEOR_SHAKE_MS);
+            double c = bossShakeClockMs * 0.001;
+            shakeX = (int) Math.round(Math.sin(c * 6.0) * amp + Math.sin(c * 3.7) * amp * 0.5);
+            shakeY = (int) Math.round(Math.sin(c * 9.0 + 1.1) * amp * 0.6);
+            if (bossMeteorShakeMs == 0) {
+                shakeX = 0;
+                shakeY = 0;
+            }
+        }
+    }
+
+    /**
+     * Draws the boss claw FX in world space: the telegraph marker at the locked strike
+     * point (INDICATOR), the rotated swing strip from the boss's body (SWING), and the
+     * one-shot impact burst where the blow connected.
+     */
+    private void drawBossClawFx(Graphics2D g2d) {
+        Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        if (bossClawPhase == BossClawPhase.INDICATOR && !bossClawIndicatorFrames.isEmpty()) {
+            blitFx(g2d, bossClawIndicatorFrames, bossClawIndicatorAspect, BOSS_CLAW_DRAW,
+                    BOSS_CLAW_INDICATOR_FRAME_MS, bossClawStrikeX, bossClawStrikeY,
+                    (int) bossClawPhaseMs);
+        } else if (bossClawPhase == BossClawPhase.SWING && !bossClawFrames.isEmpty()) {
+            // Rotate the swing strip from the boss body centre toward the strike point.
+            int fi = (int) (bossClawPhaseMs / BOSS_CLAW_SWING_FRAME_MS);
+            if (fi >= bossClawFrames.size()) {
+                fi = bossClawFrames.size() - 1;
+            }
+            BufferedImage img = bossClawFrames.get(fi);
+            float bx = (float) bossX;
+            float by = (float) bossY - bossBodyCenterOffset();
+            double ang = Math.atan2(bossClawStrikeY - by, bossClawStrikeX - bx);
+            int stripLen = Math.max(1, (int) Math.round(220 * scale));
+            int stripH = Math.max(1, (int) Math.round(stripLen * img.getHeight()
+                    / (float) img.getWidth()));
+            int sx0 = offsetX + (int) Math.round(bx * scale) + (int) Math.round(40 * scale);
+            int sy0 = offsetY + (int) Math.round(by * scale);
+            java.awt.geom.AffineTransform old = g2d.getTransform();
+            g2d.translate(sx0, sy0);
+            g2d.rotate(ang);
+            g2d.drawImage(img, 0, -stripH / 2, stripLen, stripH, null);
+            g2d.setTransform(old);
+        }
+        // Impact burst (plays at the locked strike point for its full length).
+        if (bossClawImpactMs >= 0 && !bossClawImpactFrames.isEmpty()) {
+            blitFx(g2d, bossClawImpactFrames, bossClawImpactAspect, 130,
+                    BOSS_CLAW_IMPACT_FRAME_MS, bossClawImpactX, bossClawImpactY,
+                    (int) bossClawImpactMs);
+        }
+        if (prev != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
+        }
+    }
+
+    /**
+     * Draws the boss meteor FX in world space: the looping target marker (TARGET) and the
+     * 32-frame falling meteor that grows toward the ground (FALL).
+     */
+    private void drawBossMeteorFx(Graphics2D g2d) {
+        Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        if (bossMeteorPhase == BossMeteorPhase.TARGET && !bossMeteorTargetFrames.isEmpty()) {
+            blitFx(g2d, bossMeteorTargetFrames, bossMeteorTargetAspect, BOSS_METEOR_TARGET_DRAW,
+                    BOSS_METEOR_TARGET_FRAME_MS, bossMeteorX, bossMeteorY,
+                    (int) bossMeteorPhaseMs);
+        } else if (bossMeteorPhase == BossMeteorPhase.FALL && !bossMeteorFrames.isEmpty()) {
+            float t = clamp01((float) (bossMeteorPhaseMs / (float) BOSS_METEOR_FALL_MS));
+            int fi = (int) (t * (bossMeteorFrames.size() - 1));
+            BufferedImage img = bossMeteorFrames.get(Math.min(fi, bossMeteorFrames.size() - 1));
+            int size = Math.max(1, (int) Math.round((60 + 200 * t) * scale));
+            int w = Math.max(1, (int) Math.round(size * img.getWidth() / (float) img.getHeight()));
+            int cx = offsetX + (int) Math.round(bossMeteorX * scale);
+            int cy = offsetY + (int) Math.round(bossMeteorY * scale);
+            g2d.drawImage(img, cx - w / 2, cy - size / 2, w, size, null);
+        }
+        if (prev != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
+        }
+    }
+
+    /**
+     * Starts a teleport burst: capture the origin, choose a fresh in-arena destination away from
+     * the player, flip the burst on (which hides the hare sprite and shows the BossTeleport FX),
+     * and pop a random taunt line. The matching arrival (see {@link #updateBossCombat}) fires the
+     * next attack once the hop finishes.
+     */
+    private void bossBeginTeleport() {
+        float[] dest = bossRandomInArena(150f);
+        // Nudge the destination so the boss never hops onto the survivor's toes.
+        if (player != null) {
+            float pdx = dest[0] - player.getX();
+            float pdy = dest[1] - player.getY();
+            if (Math.hypot(pdx, pdy) < 240f) {
+                float[] alt = bossRandomInArena(150f);
+                dest[0] = alt[0];
+                dest[1] = alt[1];
+            }
+        }
+        bossTeleportFromX = bossX;
+        bossTeleportFromY = bossY;
+        bossTeleportToX = dest[0];
+        bossTeleportToY = dest[1];
+        bossTeleportMillis = 0;
+        if (!dialogueActive) {
+            String[][] taunt = { BOSS_TAUNTS[bossRandom.nextInt(BOSS_TAUNTS.length)] };
+            startScriptedDialogue(taunt, null);
+        }
+    }
+
+    /** Runs the next attack in the missiles → summon-witch → beam rotation, then advances it. */
+    private void bossPerformAttack() {
+        switch (bossAttackIndex) {
+            case 0:
+                bossFireMissiles();
+                break;
+            case 1:
+                bossSummonWitch();
+                break;
+            case 2:
+                bossFireBeam();
+                break;
+            default:
+                break;
+        }
+        bossAttackIndex = (bossAttackIndex + 1) % 3;
+    }
+
+    /** Launches a short fan of {@link #BOSS_MISSILE_COUNT} missiles from the boss toward the player. */
+    private void bossFireMissiles() {
+        if (player == null || player.isDead()) {
+            return;
+        }
+        float base = (float) Math.atan2(player.getY() - bossY, player.getX() - bossX);
+        float spread = 0.22f;
+        int n = BOSS_MISSILE_COUNT;
+        for (int i = 0; i < n; i++) {
+            float a = base + (i - (n - 1) / 2f) * spread;
+            float vx = (float) Math.cos(a) * BOSS_MISSILE_SPEED;
+            float vy = (float) Math.sin(a) * BOSS_MISSILE_SPEED;
+            bossMissiles.add(new BossMissile((float) bossX, (float) bossY, vx, vy,
+                    BOSS_MISSILE_DAMAGE));
+        }
+    }
+
+    /** Fires a single telegraphed beam from the boss along the direction it faces the player. */
+    private void bossFireBeam() {
+        if (player == null || player.isDead()) {
+            return;
+        }
+        float ang = (float) Math.atan2(player.getY() - bossY, player.getX() - bossX);
+        bossBeams.add(new BossBeam((float) bossX, (float) bossY, ang, BOSS_BEAM_LEN));
+    }
+
+    /**
+     * Drops one witch (a Wave-Two-style autonomous {@link Enemy}) into a free {@link #enemySlots}
+     * slot at a random in-arena point near the boss, with the zombie-summon burst as its entrance.
+     * Respects {@link #BOSS_MAX_WITCHES}; no-op if the sheet is missing or the field is full.
+     */
+    private void bossSummonWitch() {
+        if (witchSheet == null || enemySlots.length == 0) {
+            return;
+        }
+        int live = 0;
+        for (Enemy e : enemySlots) {
+            if (e != null && e.witchMode && !e.isDead()) {
+                live++;
+            }
+        }
+        if (live >= BOSS_MAX_WITCHES) {
+            return;
+        }
+        int slot = -1;
+        for (int i = 0; i < enemySlots.length; i++) {
+            if (enemySlots[i] == null || enemySlots[i].isGone()) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot < 0) {
+            return;
+        }
+        float[] pt = bossRandomInArena(140f);
+        Enemy witch = Enemy.createWitch(witchSheet, Math.round(pt[0]), Math.round(pt[1]));
+        enemySlots[slot] = witch;
+        respawnTimers[slot] = -1;
+        // Entrance: the same SummonZombies burst the witch plays for its summons.
+        summonFx.add(new SummonFx(witch.getX(), witch.getY()));
+    }
+
+    /** Picks a uniformly-random point clamped inside the collision barrier (inset by {@code inset}). */
+    private float[] bossRandomInArena(float inset) {
+        float minX = Float.MAX_VALUE, maxX = -Float.MAX_VALUE;
+        float minY = Float.MAX_VALUE, maxY = -Float.MAX_VALUE;
+        for (int i = 0; i < Arena.N; i++) {
+            if (Arena.VX[i] < minX) minX = Arena.VX[i];
+            if (Arena.VX[i] > maxX) maxX = Arena.VX[i];
+            if (Arena.VY[i] < minY) minY = Arena.VY[i];
+            if (Arena.VY[i] > maxY) maxY = Arena.VY[i];
+        }
+        float[] xy = {
+            minX + bossRandom.nextFloat() * (maxX - minX),
+            minY + bossRandom.nextFloat() * (maxY - minY),
+        };
+        Arena.clamp(xy, inset);
+        return xy;
+    }
+
+    /** Flies the boss missiles, damaging the survivor on contact and bursting on a fuse/expiry. */
+    private void updateBossMissiles(long deltaMillis) {
+        if (bossMissiles.isEmpty()) {
+            return;
+        }
+        float dt = deltaMillis / 1000f;
+        java.util.Iterator<BossMissile> it = bossMissiles.iterator();
+        while (it.hasNext()) {
+            BossMissile m = it.next();
+            m.clock += (int) deltaMillis;
+            if (!missileDef.projFrames.isEmpty()) {
+                m.frame = (m.clock / BOSS_MISSILE_FRAME_MS) % missileDef.projFrames.size();
+            }
+            m.x += m.vx * dt;
+            m.y += m.vy * dt;
+
+            boolean consumed = false;
+            if (player != null && !player.isDead()
+                    && dist(m.x, m.y, player.getX(), player.getY()) <= 44f) {
+                player.takeDamage(m.damage);
+                weaponImpacts.add(new WeaponFx(missileDef, m.x, m.y));
+                consumed = true;
+            } else if (m.clock >= BOSS_MISSILE_FUSE_MS) {
+                weaponImpacts.add(new WeaponFx(missileDef, m.x, m.y));
+                consumed = true;
+            } else if (mapImage != null) {
+                int pad = 80;
+                if (m.x < -pad || m.y < -pad || m.x > mapImage.getWidth() + pad
+                        || m.y > mapImage.getHeight() + pad) {
+                    consumed = true;
+                }
+            }
+            if (consumed) {
+                it.remove();
+            }
+        }
+    }
+
+    /**
+     * Advances the boss beams through windup → hot → fade. While hot, the beam damages the
+     * survivor exactly once if they stand within its width along its length.
+     */
+    private void updateBossBeams(long deltaMillis) {
+        if (bossBeams.isEmpty()) {
+            return;
+        }
+        java.util.Iterator<BossBeam> it = bossBeams.iterator();
+        while (it.hasNext()) {
+            BossBeam b = it.next();
+            b.clock += (int) deltaMillis;
+            boolean hot = b.clock >= BOSS_BEAM_WINDUP_MS
+                    && b.clock < BOSS_BEAM_WINDUP_MS + BOSS_BEAM_HOT_MS;
+            if (hot && !b.hit && player != null && !player.isDead()) {
+                float ex = b.x + (float) Math.cos(b.ang) * b.len;
+                float ey = b.y + (float) Math.sin(b.ang) * b.len;
+                float d = pointSegDist(player.getX(), player.getY(), b.x, b.y, ex, ey);
+                if (d <= BOSS_BEAM_WIDTH * 0.5f + 22f) {
+                    player.takeDamage(BOSS_BEAM_DAMAGE);
+                    b.hit = true;
+                }
+            }
+            int life = BOSS_BEAM_WINDUP_MS + BOSS_BEAM_HOT_MS + 350;
+            if (b.clock >= life) {
+                it.remove();
+            }
+        }
+    }
+
+    /** Shortest distance from point (px,py) to segment (ax,ay)-(bx,by). */
+    private static float pointSegDist(float px, float py, float ax, float ay, float bx, float by) {
+        float dx = bx - ax;
+        float dy = by - ay;
+        float len2 = dx * dx + dy * dy;
+        float t = len2 > 1e-6f ? ((px - ax) * dx + (py - ay) * dy) / len2 : 0f;
+        if (t < 0f) {
+            t = 0f;
+        } else if (t > 1f) {
+            t = 1f;
+        }
+        float projx = ax + t * dx;
+        float projy = ay + t * dy;
+        return (float) Math.hypot(px - projx, py - projy);
+    }
+
+    /** Draws the boss missiles, rotated along their velocity, reusing the missile weapon's art. */
+    private void drawBossMissiles(Graphics2D g2d) {
+        if (bossMissiles.isEmpty() || missileDef.projFrames.isEmpty()) {
+            return;
+        }
+        Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        for (BossMissile m : bossMissiles) {
+            BufferedImage img = missileDef.projFrames.get(
+                    Math.min(m.frame, missileDef.projFrames.size() - 1));
+            double drawH = BOSS_MISSILE_DRAW * scale;
+            double drawW = drawH * (missileDef.projAspect > 0f ? missileDef.projAspect : 1f);
+            double px = offsetX + m.x * scale;
+            double py = offsetY + m.y * scale;
+            double ang = Math.atan2(m.vy, m.vx);
+            java.awt.geom.AffineTransform old = g2d.getTransform();
+            g2d.translate(px, py);
+            g2d.rotate(ang);
+            g2d.drawImage(img, (int) Math.round(-drawW / 2), (int) Math.round(-drawH / 2),
+                    (int) Math.round(drawW), (int) Math.round(drawH), null);
+            g2d.setTransform(old);
+        }
+        if (prev != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
+        }
+    }
+
+    /**
+     * Draws the boss beams as a glowing world-space line. During the windup it renders faint and
+     * thin as a telegraph; once hot it widens and brightens (a layered fire-core + arcane-halo);
+     * then it fades out.
+     */
+    private void drawBossBeams(Graphics2D g2d) {
+        if (bossBeams.isEmpty()) {
+            return;
+        }
+        Object prevAA = g2d.getRenderingHint(RenderingHints.KEY_ANTIALIASING);
+        g2d.setRenderingHint(RenderingHints.KEY_ANTIALIASING,
+                RenderingHints.VALUE_ANTIALIAS_ON);
+        java.awt.Composite oldc = g2d.getComposite();
+        for (BossBeam b : bossBeams) {
+            float ex = b.x + (float) Math.cos(b.ang) * b.len;
+            float ey = b.y + (float) Math.sin(b.ang) * b.len;
+            float sx = offsetX + b.x * (float) scale;
+            float sy = offsetY + b.y * (float) scale;
+            float tx = offsetX + ex * (float) scale;
+            float ty = offsetY + ey * (float) scale;
+            boolean hot = b.clock >= BOSS_BEAM_WINDUP_MS
+                    && b.clock < BOSS_BEAM_WINDUP_MS + BOSS_BEAM_HOT_MS;
+            if (b.clock < BOSS_BEAM_WINDUP_MS) {
+                float g = b.clock / (float) BOSS_BEAM_WINDUP_MS;
+                float w = Math.max(2f, (float) (BOSS_BEAM_WIDTH * 0.35f * g * scale));
+                g2d.setComposite(java.awt.AlphaComposite.getInstance(
+                        java.awt.AlphaComposite.SRC_OVER, 0.25f + 0.35f * g));
+                g2d.setStroke(new java.awt.BasicStroke(w, java.awt.BasicStroke.CAP_ROUND,
+                        java.awt.BasicStroke.JOIN_ROUND));
+                g2d.setColor(new java.awt.Color(255, 120, 40));
+                g2d.drawLine((int) sx, (int) sy, (int) tx, (int) ty);
+            } else if (hot) {
+                g2d.setComposite(java.awt.AlphaComposite.getInstance(
+                        java.awt.AlphaComposite.SRC_OVER, 0.35f));
+                g2d.setStroke(new java.awt.BasicStroke(
+                        (float) (BOSS_BEAM_WIDTH * 1.5f * scale), java.awt.BasicStroke.CAP_ROUND,
+                        java.awt.BasicStroke.JOIN_ROUND));
+                g2d.setColor(new java.awt.Color(150, 90, 255));
+                g2d.drawLine((int) sx, (int) sy, (int) tx, (int) ty);
+                g2d.setComposite(java.awt.AlphaComposite.getInstance(
+                        java.awt.AlphaComposite.SRC_OVER, 0.95f));
+                g2d.setStroke(new java.awt.BasicStroke(
+                        (float) (BOSS_BEAM_WIDTH * scale), java.awt.BasicStroke.CAP_ROUND,
+                        java.awt.BasicStroke.JOIN_ROUND));
+                g2d.setColor(new java.awt.Color(255, 90, 30));
+                g2d.drawLine((int) sx, (int) sy, (int) tx, (int) ty);
+                g2d.setStroke(new java.awt.BasicStroke(
+                        (float) (BOSS_BEAM_WIDTH * 0.4f * scale), java.awt.BasicStroke.CAP_ROUND,
+                        java.awt.BasicStroke.JOIN_ROUND));
+                g2d.setColor(new java.awt.Color(255, 245, 210));
+                g2d.drawLine((int) sx, (int) sy, (int) tx, (int) ty);
+            } else {
+                float g = 1f - (b.clock - (BOSS_BEAM_WINDUP_MS + BOSS_BEAM_HOT_MS)) / 350f;
+                g = Math.max(0f, Math.min(1f, g));
+                g2d.setComposite(java.awt.AlphaComposite.getInstance(
+                        java.awt.AlphaComposite.SRC_OVER, 0.6f * g));
+                g2d.setStroke(new java.awt.BasicStroke(
+                        Math.max(1f, (float) (BOSS_BEAM_WIDTH * 0.6f * g * scale)),
+                        java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
+                g2d.setColor(new java.awt.Color(255, 150, 80));
+                g2d.drawLine((int) sx, (int) sy, (int) tx, (int) ty);
+            }
+        }
+        g2d.setComposite(oldc);
+        if (prevAA != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_ANTIALIASING, prevAA);
+        }
+    }
+
+    /**
+     * Plays the BossTeleport burst on the moving boss during a Wave Three hop. The hare sprite is
+     * hidden while {@link #bossTeleportMillis} is active, so this single burst sells the teleport.
+     */
+    private void drawBossTeleportBurst(Graphics2D g2d) {
+        if (bossTeleportMillis < 0 || bossTeleportFrames.isEmpty()) {
+            return;
+        }
+        Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        int frameIdx = (int) ((bossTeleportMillis / BOSS_TELEPORT_FRAME_MS)
+                % bossTeleportFrames.size());
+        BufferedImage bf = bossTeleportFrames.get(Math.min(frameIdx, bossTeleportFrames.size() - 1));
+        int bh = (int) Math.round((HARE_TARGET_MAP_H * 1.25f) * scale);
+        int bw = Math.max(1, (int) Math.round(bh * (bossTeleportAspect > 0f ? bossTeleportAspect : 1f)));
+        int cx = offsetX + (int) Math.round(bossX * scale);
+        int groundY = offsetY + (int) Math.round(bossY * scale);
+        g2d.drawImage(bf, cx - bw / 2, groundY - bh, bw, bh, null);
+        if (prev != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
+        }
     }
 
     /**
@@ -5553,6 +6912,9 @@ class GamePanel extends JPanel implements Runnable {
             paintHealthBar(g2d, panelW);
             paintHudIndicators(g2d, panelW);
         }
+        // Wave Three boss health bar (top-centre), drawn over the scene but under the wave
+        // overlay/dialogue so the banner reveal reads first.
+        paintBossHealthBar(g2d, panelW);
 
         if (showCoords) {
             paintCoordOverlay(g2d, panelW, panelH);
@@ -5659,6 +7021,15 @@ class GamePanel extends JPanel implements Runnable {
         // in world space over the (now-empty) horde so it tracks the camera zoom/pan.
         if (hareSpawned) {
             paintFinaleHare(g2d);
+        }
+        // Wave Three boss FX: the teleport burst during a hop, the arcane beams, the missiles,
+        // and the claw / meteor attack sequences.
+        if (bossActive) {
+            drawBossTeleportBurst(g2d);
+            drawBossBeams(g2d);
+            drawBossMissiles(g2d);
+            drawBossClawFx(g2d);
+            drawBossMeteorFx(g2d);
         }
         // Blood spray sits on top of everything so it reads as foreground gore.
         for (Enemy enemy : enemySlots) {
@@ -5798,8 +7169,10 @@ class GamePanel extends JPanel implements Runnable {
         }
 
         // ----- Countdown phase (one-shot wave, hourglass on the left) -----
+        // Wave Three has no countdown timer (the boss health bar replaces it), so the timer
+        // is only painted for Waves One and Two.
         long cd = t - WAVE_BANNER_MS;
-        if (cd >= 0 && cd <= waveCountdownMs + WAVE_FADE_MS) {
+        if (waveNumber < 3 && cd >= 0 && cd <= waveCountdownMs + WAVE_FADE_MS) {
             float a = Math.min(1f, cd / (float) WAVE_FADE_MS)
                     * Math.min(1f, (waveCountdownMs + WAVE_FADE_MS - cd) / (float) WAVE_FADE_MS);
             if (a > 0f) {
@@ -6173,6 +7546,10 @@ class GamePanel extends JPanel implements Runnable {
      * frozen death→reanimate window) so the welcome-back effects animate.
      */
     private void updateOverlaysFx(long deltaMillis) {
+        // Boss health bar: its fade-in reveal clock ticks for the whole wave once armed.
+        if (bossBarActive) {
+            bossBarMillis += deltaMillis;
+        }
         // Speech bubble: active only while the SURVIVOR is the one talking on-screen.
         boolean talking = isSurvivorTalking();
         if (talking) {
@@ -6808,32 +8185,29 @@ class GamePanel extends JPanel implements Runnable {
     }
 
     /**
-     * Finale beat 6: drop the Harebinger on the field at the leftmost spawn point, freeze it,
-     * and push the camera onto it as it speaks. This is the ??? now embodied as the Harebinger,
-     * so the portrait reuses the narrator (hare) sprite.
+     * Finale beat 6: drop the Harebinger on the field just inside the door, freeze it, and
+     * push the camera onto it as it speaks. This is the ??? now embodied as the Harebinger,
+     * so the portrait reuses the narrator (hare) sprite. Spawning a few pixels in front of
+     * the door keeps it in the open arena where the survivor can actually reach and hit it.
      */
     private void finaleBeatHareArrives() {
         finaleRainbowToken = null;
-        if (enemySpawns.length > 0) {
-            int idx = 0; // leftmost spawn point (smallest x)
-            int best = enemySpawns[0][0];
-            for (int i = 1; i < enemySpawns.length; i++) {
-                if (enemySpawns[i][0] < best) {
-                    best = enemySpawns[i][0];
-                    idx = i;
-                }
-            }
-            hareSpawnIndex = idx;
-            hareSpawned = true;
-            hareAnimMillis = 0;
-            finaleFocusX = enemySpawns[idx][0];
-            finaleFocusY = enemySpawns[idx][1];
-            // Face the hare toward the survivor (the bunny idle art reads as facing left, so
-            // we mirror it when the survivor is to the right of the spawn point).
-            hareFacingRight = player != null && player.getX() > enemySpawns[idx][0];
-        }
+        hareSpawnIndex = 0;
+        hareSpawned = true;
+        hareAnimMillis = 0;
+        hareSpawnMillis = 0; // restart the teleport → fade → shrink arrival sequence
+        bossX = BOSS_SPAWN_X;
+        bossY = BOSS_SPAWN_Y;
+        finaleFocusX = BOSS_SPAWN_X;
+        finaleFocusY = BOSS_SPAWN_Y;
+        // Face the hare toward the survivor (the bunny idle art reads as facing left, so
+        // we mirror it when the survivor is to the right of the spawn point).
+        hareFacingRight = player != null && player.getX() > bossX;
         finaleFocus = 2;
-        startScriptedDialogue(FINALE_HARE_LINES, this::finaleEnd);
+        // Hold the camera on the spawn point while the BossTeleport burst + fade-in + shrink
+        // play out, THEN let the Harebinger speak its arrival line.
+        hareArriveHoldMillis = HARE_TELEPORT_MS + HARE_SPAWN_MS;
+        hareArriveNext = () -> startScriptedDialogue(FINALE_HARE_LINES, this::finaleEnd);
     }
 
     /**
@@ -6882,6 +8256,8 @@ class GamePanel extends JPanel implements Runnable {
     private void beginWaveThree() {
         waveNumber = 3;
         waveBannerText = "Wave Three: The Harebinger";
+        // No countdown timer for this wave — the boss health bar replaces it — so the wave
+        // overlay only runs the banner then fades. The bar reveal is driven by bossBarMillis.
         waveCountdownMs = WAVE3_COUNTDOWN_MS;
         waveOverlayActive = true;
         waveOverlayMillis = 0;
@@ -6891,6 +8267,34 @@ class GamePanel extends JPanel implements Runnable {
         waveSpawnCursor = 0;
         waveReleased = true;
         powerUpFirstDropDone = false; // guarantee a power-up on this wave's first kill
+        // Arm the persistent boss health bar: it fades in after the wave-three banner clears.
+        bossBarActive = true;
+        bossBarMillis = 0;
+        bossHealthRatio = 1f;
+        bossHealth = BOSS_MAX_HEALTH;
+        bossDefeated = false;
+        bossDeathClockMs = 0;
+        bossHitFlashMs = 0;
+        // Arm the live boss-combat tick: the witch gate opens 30 s in, then a witch every 15 s;
+        // the claw telegraph fires every 15 s and the meteor every 20 s (with screen shake).
+        bossActive = true;
+        bossWaveElapsedMs = 0;
+        bossMeleeClockMs = 0;
+        bossMeteorClockMs = 0;
+        bossClawPhase = BossClawPhase.IDLE;
+        bossClawPhaseMs = 0;
+        bossClawImpactMs = -1;
+        bossMeteorPhase = BossMeteorPhase.IDLE;
+        bossMeteorPhaseMs = 0;
+        bossMeteorShakeMs = 0;
+        bossTeleportClockMs = 0;
+        bossWitchClockMs = 0;
+        bossAttackIndex = 0;
+        bossTeleportMillis = -1;
+        bossMissiles.clear();
+        bossBeams.clear();
+        targetBossLocked = false;
+        powerUpIntroClockMs = 0;
         // The Harebinger is already on the field (finaleEnd kept hareSpawned true); restore control.
         input.setLocked(false);
     }
@@ -7114,13 +8518,44 @@ class GamePanel extends JPanel implements Runnable {
         witchRef = null;
         witchScreechActive = false;
         witchPhase = 0;
-        // Reset the Wave One finale (Harebinger) cinematic.
+        // Reset the Harebinger finale cinematic (now the Wave Two → Three finale).
         finaleActive = false;
         finaleFocus = 0;
         hareSpawned = false;
         hareFacingRight = false;
         hareAnimMillis = 0;
         hareSpawnIndex = 0;
+        hareSpawnMillis = 0;
+        hareArriveHoldMillis = 0;
+        hareArriveNext = null;
+        // Disarm the Wave Three boss health bar for the next run.
+        bossBarActive = false;
+        bossBarMillis = 0;
+        bossHealthRatio = 1f;
+        // Tear down the live boss-combat state.
+        bossActive = false;
+        bossDefeated = false;
+        bossDeathClockMs = 0;
+        bossHitFlashMs = 0;
+        bossWaveElapsedMs = 0;
+        bossMeleeClockMs = 0;
+        bossMeteorClockMs = 0;
+        bossClawPhase = BossClawPhase.IDLE;
+        bossClawPhaseMs = 0;
+        bossClawImpactMs = -1;
+        bossMeteorPhase = BossMeteorPhase.IDLE;
+        bossMeteorPhaseMs = 0;
+        bossMeteorShakeMs = 0;
+        bossTeleportClockMs = 0;
+        bossWitchClockMs = 0;
+        bossAttackIndex = 0;
+        bossTeleportMillis = -1;
+        bossMissiles.clear();
+        bossBeams.clear();
+        targetBossLocked = false;
+        powerUpIntroClockMs = 0;
+        bossX = 0.0;
+        bossY = 0.0;
         finaleRainbowToken = null;
         finaleFocusX = 0.0;
         finaleFocusY = 0.0;
@@ -7268,8 +8703,10 @@ class GamePanel extends JPanel implements Runnable {
         BufferedImage portrait = null;
         if (speaker.equals("SURVIVOR") && dialoguePortrait != null) {
             portrait = dialoguePortrait;
-        } else if (speaker.equals("???") && !bunnyIdleFrames.isEmpty()) {
-            // Animate the narrator's idle loop so the bunny feels alive while it talks.
+        } else if ((speaker.equals("???") || speaker.equals("THE HAREBINGER"))
+                && !bunnyIdleFrames.isEmpty()) {
+            // Animate the narrator's idle loop so the bunny feels alive while it talks. The
+            // Harebinger IS the narrator embodied, so it reuses the same bunny portrait.
             int fi = (int) ((dialogueLineMillis / BUNNY_FRAME_MS) % bunnyIdleFrames.size());
             portrait = bunnyIdleFrames.get(Math.min(fi, bunnyIdleFrames.size() - 1));
         }
@@ -7287,10 +8724,12 @@ class GamePanel extends JPanel implements Runnable {
             }
         }
 
-        // Speaker name, centred above the text. SURVIVOR (and DR. VOSS) read blue.
-        java.awt.Color nameColor = (speaker.equals("???") || speaker.equals("SURVIVOR"))
-                ? new java.awt.Color(120, 210, 255)
-                : new java.awt.Color(150, 255, 150);
+        // Speaker name, centred above the text. SURVIVOR (and the ??? / Harebinger) read blue.
+        java.awt.Color nameColor =
+                (speaker.equals("???") || speaker.equals("THE HAREBINGER")
+                        || speaker.equals("SURVIVOR"))
+                        ? new java.awt.Color(120, 210, 255)
+                        : new java.awt.Color(150, 255, 150);
         int nameTop = blockTop + portraitH + gapImageName;
         int nameW = speaker.length() * charAdv - cell;
         drawPixelText(g2d, speaker, centerX - nameW / 2, nameTop,
