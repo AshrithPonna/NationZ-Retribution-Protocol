@@ -3039,6 +3039,58 @@ class GamePanel extends JPanel implements Runnable {
             {"???", "You definitely aren't ready for my minions..."},
     };
 
+    /**
+     * Wave One finale beat 1: the {@code ???} narrator concedes after wiping the field.
+     */
+    private static final String[][] FINALE_CONCEDE_LINES = {
+            {"???", "You've surprised me, I must admit."},
+    };
+    /**
+     * Wave One finale beat 2: {@code ???} offers to let the survivor walk, prompting the
+     * survivor to demand a confrontation (camera pushes in on the survivor to speak it).
+     */
+    private static final String[][] FINALE_LETGO_LINES = {
+            {"???", "I guess, with this, I'll have to let you go..."},
+    };
+    /** Spoken by the SURVIVOR while the camera is tight on them. */
+    private static final String[][] FINALE_SURVIVOR_LINES = {
+            {"SURVIVOR", "No...you are the cause of all of this, face me."},
+    };
+    /** The {@code ???} answers the demand with silence (camera eases back out). */
+    private static final String[][] FINALE_SILENCE_LINES = {
+            {"???", "*Silence*"},
+    };
+    /**
+     * The {@code ???} announces the Harebinger. The word "Harebinger" renders in animated
+     * rainbow (see {@link #finaleRainbowToken}) while the whole line waves.
+     */
+    private static final String[][] FINALE_ANNOUNCE_LINES = {
+            {"???", "The Harebinger has arrived."},
+    };
+    /** Spoken by the Harebinger itself once it drops on the field (camera on the hare). */
+    private static final String[][] FINALE_HARE_LINES = {
+            {"???", "The time has arrived."},
+    };
+    /** The token in the announcement line that should read as rainbow text. */
+    private static final String FINALE_RAINBOW_TOKEN = "Harebinger";
+
+    /**
+     * Wave One finale (Harebinger) cinematic state. Set true for the whole scripted
+     * sequence that runs when Wave One's countdown expires; the camera re-targets to the
+     * survivor / hare based on {@link #finaleFocus} while it is active. {@link #hareSpawned}
+     * drops the on-field hare sprite at the leftmost spawn point; {@link #finaleFocus} is
+     * 0 = wide, 1 = survivor, 2 = hare; {@link #finaleRainbowToken} (nullable) makes the
+     * dialogue renderer paint that word in animated rainbow. Loop-thread only.
+     */
+    private boolean finaleActive = false;
+    private int finaleFocus = 0;
+    private boolean hareSpawned = false;
+    private String finaleRainbowToken = null;
+    private double finaleFocusX = 0.0;
+    private double finaleFocusY = 0.0;
+    /** Per-frame idle clock for the on-field hare sprite. */
+    private long hareAnimMillis = 0;
+
     /** The witch's spawn beat: a single {@code WITCH} screech, no portrait. */
     private static final String[][] WITCH_SCREECH_LINES = {
             {"WITCH", "*Screeches*"},
@@ -3123,6 +3175,13 @@ class GamePanel extends JPanel implements Runnable {
     private boolean waveReleased = false;         // loop-thread only
     /** True once the Wave One finale has run (guards re-triggering it from the clock). */
     private boolean waveOneFinished = false;      // loop-thread only
+    /**
+     * True once the Wave Two finale has run (the 1:30 countdown expired, every witch and
+     * zombie was wiped, and the narrator dialogue fired). Guards the wave clock from
+     * re-triggering the wipe and stops {@link #respawnWitchesIfNeeded} from re-seeding
+     * witches onto the field while the cutscene plays.
+     */
+    private boolean waveTwoFinished = false;      // loop-thread only
     /** True once the Wave Two witch has been released (so it spawns exactly once). */
     private boolean witchSpawned = false;         // loop-thread only
     /** Index into {@link #enemySpawns} of the left spawn point used by the witch. */
@@ -3169,6 +3228,8 @@ class GamePanel extends JPanel implements Runnable {
      */
     private static final double CAM_WITCH_ZOOM = 2.8;
     private static final double CAM_WITCH_SETTLE = 1.06; // zoom considered "back out" below this
+    /** Tight push-in used by the Wave One finale when it focuses the survivor or the hare. */
+    private static final double CAM_FINALE_ZOOM = 2.6;
     private volatile boolean witchScreechActive = false; // loop-thread writes, paint/camera reads
     private int witchPhase = 0;                     // loop-thread only
     private Enemy witchRef;                         // loop-thread only
@@ -3188,6 +3249,8 @@ class GamePanel extends JPanel implements Runnable {
     private static final int WAVE_COUNTDOWN_MS = 45000; // Wave One timer: 45 s after the banner
     /** Wave Two is a longer 1:30 countdown ("The Puppets"). */
     private static final int WAVE2_COUNTDOWN_MS = 90000;
+    /** Wave Three ("The Harebinger") countdown length. */
+    private static final int WAVE3_COUNTDOWN_MS = 120000;
     private static final int WAVE_FADE_MS = 600;        // cross-fade / fade-out
     /**
      * The active wave's banner text + countdown length. {@link #waveNumber} tracks which
@@ -3499,16 +3562,16 @@ class GamePanel extends JPanel implements Runnable {
      * rotated toward it); the impact PNG is an 8x2 burst played where the shot lands.
      *
      * <ul>
-     *   <li>Sniper — SniperAttackAsset (4x1) / SniperImpactAsset (8x2): 3s/shot, instakill,
+     *   <li>Sniper — SniperAttackAsset (4x1) / SniperImpactAsset (8x2): 0.75s/shot, instakill,
      *       fast pinpoint round.</li>
      *   <li>Submachine — SubmachineAttackAsset (7x1) / SubmachineImpactAsset (8x2): sprays,
      *       2 hp per bullet.</li>
-     *   <li>Missile — MissileAttackAsset (6x1) / MissileAttackImpactAsset (8x2): 5s/shot,
+     *   <li>Missile — MissileAttackAsset (6x1) / MissileAttackImpactAsset (8x2): 0.5s/shot,
      *       20 hp + splash to every enemy in the blast radius.</li>
      * </ul>
      */
     private void loadWeaponFx() {
-        sniperDef.fireMs = 3000;
+        sniperDef.fireMs = 750; // 0.75s between shots
         sniperDef.damage = 9999; // instakill — overwhelms any enemy's health bar (incl. witch)
         sniperDef.instakill = true;
         sniperDef.projSpeed = 1150f;
@@ -3537,7 +3600,7 @@ class GamePanel extends JPanel implements Runnable {
                 smgDef.impactFrames, new float[] { 0f }, "Submachine impact");
         smgDef.impactAspect = aspectOf(smgDef.impactFrames);
 
-        missileDef.fireMs = 5000;
+        missileDef.fireMs = 500; // 0.5s between shots
         missileDef.damage = 20;
         missileDef.splash = true;
         missileDef.splashRadius = 180f;
@@ -4132,6 +4195,15 @@ class GamePanel extends JPanel implements Runnable {
             }
             // witchPhase == 1: leave the wide targets in place so the camera eases out.
         }
+        // The Wave One finale cutscene owns the camera while active: push in on the survivor
+        // (finaleFocus == 1) or the freshly-dropped Harebinger (finaleFocus == 2) using the
+        // focus point captured by the beat that set it; 0 = stay wide. This takes precedence
+        // over the (non-overlapping) witch screech targeting.
+        if (finaleActive && finaleFocus != 0) {
+            targetZoom = CAM_FINALE_ZOOM;
+            targetX = finaleFocusX;
+            targetY = finaleFocusY;
+        }
         double k = 1.0 - Math.exp(-CAM_EASE_RATE * (deltaMillis / 1000.0));
         camZoom += (targetZoom - camZoom) * k;
         camX += (targetX - camX) * k;
@@ -4148,7 +4220,52 @@ class GamePanel extends JPanel implements Runnable {
                 witchRef.setFrozen(false);
             }
         }
+        // Advance the on-field Harebinger's idle animation clock while it is on screen.
+        if (hareSpawned) {
+            hareAnimMillis += deltaMillis;
+        }
     }
+
+    /**
+     * Draws the finale Harebinger in world space at its spawn point (tracks the camera). The
+     * hare sprite cells are 45x64 (taller than wide), so we scale by height and preserve the
+     * aspect ratio; the idle loop plays from the narrator bunny frames facing the survivor.
+     */
+    private void paintFinaleHare(Graphics2D g2d) {
+        if (bunnyIdleFrames.isEmpty() || enemySpawns.length == 0) {
+            return;
+        }
+        int[] spawn = enemySpawns[Math.min(hareSpawnIndex, enemySpawns.length - 1)];
+        BufferedImage frame = hareFacingRight
+                ? bunnyIdleFrames.get(0)
+                : bunnyIdleFrames.get(0);
+        int fi = (int) ((hareAnimMillis / BUNNY_FRAME_MS) % bunnyIdleFrames.size());
+        frame = bunnyIdleFrames.get(Math.min(fi, bunnyIdleFrames.size() - 1));
+        Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+        g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        int drawH = (int) Math.round(HARE_MAP_H * scale);
+        int drawW = Math.max(1, Math.round(drawH * (frame.getWidth() / (float) frame.getHeight())));
+        int sx = offsetX + (int) Math.round(spawn[0] * scale) - drawW / 2;
+        int sy = offsetY + (int) Math.round(spawn[1] * scale) - drawH;
+        if (hareFacingRight) {
+            java.awt.geom.AffineTransform old = g2d.getTransform();
+            g2d.translate(sx + drawW, sy);
+            g2d.scale(-1.0, 1.0);
+            g2d.drawImage(frame, 0, 0, drawW, drawH, null);
+            g2d.setTransform(old);
+        } else {
+            g2d.drawImage(frame, sx, sy, drawW, drawH, null);
+        }
+        if (prev != null) {
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, prev);
+        }
+    }
+
+    /** On-field height (map px) of the finale Harebinger sprite. */
+    private static final int HARE_MAP_H = 260;
+    /** True once the hare is on the field, to face it toward the survivor; set per beat. */
+    private boolean hareFacingRight = false;
 
     /**
      * Advances the Wave One title-card clock and drives the world screen-shake. The
@@ -4178,9 +4295,14 @@ class GamePanel extends JPanel implements Runnable {
             shakeY = 0;
             // Wave One's timer running out: kill every zombie on the field (the overlay has
             // just faded), then the ??? narrator speaks the intermission lines and Wave Two
-            // ("The Puppets") fires. Wave Two's timer end has no scripted follow yet.
+            // ("The Puppets") fires.
             if (waveNumber == 1 && deathPhase == DeathPhase.NONE) {
                 startWaveOneFinale();
+            }
+            // Wave Two's 1:30 timer running out: wipe every witch and zombie off the field,
+            // then the ??? narrator speaks. Guarded by waveTwoFinished so it fires once.
+            if (waveNumber == 2 && deathPhase == DeathPhase.NONE) {
+                startWaveTwoFinale();
             }
             return;
         }
@@ -5533,6 +5655,11 @@ class GamePanel extends JPanel implements Runnable {
                 enemy.draw(g2d, scale, offsetX, offsetY);
             }
         }
+        // Wave One finale: the Harebinger dropped on the field (the ??? made flesh), drawn
+        // in world space over the (now-empty) horde so it tracks the camera zoom/pan.
+        if (hareSpawned) {
+            paintFinaleHare(g2d);
+        }
         // Blood spray sits on top of everything so it reads as foreground gore.
         for (Enemy enemy : enemySlots) {
             if (enemy != null) {
@@ -6600,22 +6727,130 @@ class GamePanel extends JPanel implements Runnable {
     /**
      * Wave One finale: the countdown just ran out (and the overlay has faded). Every
      * zombie still on the field is put down (they play their death + vanish), then the
-     * {@code ???} narrator speaks the intermission lines. When those finish, {@link
-     * #beginWaveTwo} fires the "Wave Two: The Puppets" card. Idempotent via {@link
-     * #waveOneFinished} so the wave clock can never re-trigger it.
+     * {@code ???} narrator speaks the {@link #INTERMISSION_LINES} ("more intuitive")
+     * beat. When those finish, {@link #intermissionEnd} fires the "Wave Two: The Puppets"
+     * card with the witch. Idempotent via {@link #waveOneFinished} so the wave clock can
+     * never re-trigger it.
      */
     private void startWaveOneFinale() {
         if (waveOneFinished) {
             return;
         }
         waveOneFinished = true;
+        finaleActive = true;
+        finaleFocus = 0;
+        hareSpawned = false;
+        finaleRainbowToken = null;
+        hareAnimMillis = 0;
+        // Freeze the survivor for the cutscene (they stand and idle while the camera moves).
+        input.setLocked(true);
+        // The ??? wipes the field: kill every zombie on the field. waveOneFinished already
+        // gates the director from refilling Wave One, so nothing respawns; the field stays
+        // clear for the whole cinematic. Hold a wide view while the ??? speaks, then hand off
+        // to Wave Two (the "intuitive" intermission leads INTO the witch wave).
         for (Enemy e : enemySlots) {
             if (e != null) {
                 e.kill();
             }
         }
-        startScriptedDialogue(INTERMISSION_LINES, this::beginWaveTwo);
+        extraEnemies.clear();
+        witchProjectiles.clear();
+        startScriptedDialogue(INTERMISSION_LINES, this::intermissionEnd);
     }
+
+    /**
+     * The Wave One→Two intermission dialogue has finished: clear the cinematic flags, hand
+     * control back, and launch Wave Two ("The Puppets") with the witch's screech.
+     */
+    private void intermissionEnd() {
+        finaleActive = false;
+        finaleFocus = 0;
+        finaleRainbowToken = null;
+        hareSpawned = false;
+        input.setLocked(false);
+        beginWaveTwo();
+    }
+
+    /** Finale beat 1: the ??? concedes after wiping the field (wide shot). */
+    private void finaleBeatConcede() {
+        startScriptedDialogue(FINALE_CONCEDE_LINES, this::finaleBeatLetGo);
+    }
+
+    /** Finale beat 2: the ??? offers to let the survivor go (still the wide shot). */
+    private void finaleBeatLetGo() {
+        startScriptedDialogue(FINALE_LETGO_LINES, this::finaleBeatSurvivor);
+    }
+
+    /** Finale beat 3: push the camera in on the survivor as they demand a confrontation. */
+    private void finaleBeatSurvivor() {
+        if (player != null) {
+            finaleFocusX = player.getX();
+            finaleFocusY = player.getY();
+        }
+        finaleFocus = 1;
+        startScriptedDialogue(FINALE_SURVIVOR_LINES, this::finaleBeatSilence);
+    }
+
+    /** Finale beat 4: pull back to the wide view; the ??? answers with silence. */
+    private void finaleBeatSilence() {
+        finaleFocus = 0;
+        startScriptedDialogue(FINALE_SILENCE_LINES, this::finaleBeatAnnounce);
+    }
+
+    /**
+     * Finale beat 5: the ??? announces the Harebinger. "Harebinger" renders as animated
+     * rainbow text (the whole line also waves via the dialogue renderer).
+     */
+    private void finaleBeatAnnounce() {
+        finaleFocus = 0;
+        finaleRainbowToken = FINALE_RAINBOW_TOKEN;
+        startScriptedDialogue(FINALE_ANNOUNCE_LINES, this::finaleBeatHareArrives);
+    }
+
+    /**
+     * Finale beat 6: drop the Harebinger on the field at the leftmost spawn point, freeze it,
+     * and push the camera onto it as it speaks. This is the ??? now embodied as the Harebinger,
+     * so the portrait reuses the narrator (hare) sprite.
+     */
+    private void finaleBeatHareArrives() {
+        finaleRainbowToken = null;
+        if (enemySpawns.length > 0) {
+            int idx = 0; // leftmost spawn point (smallest x)
+            int best = enemySpawns[0][0];
+            for (int i = 1; i < enemySpawns.length; i++) {
+                if (enemySpawns[i][0] < best) {
+                    best = enemySpawns[i][0];
+                    idx = i;
+                }
+            }
+            hareSpawnIndex = idx;
+            hareSpawned = true;
+            hareAnimMillis = 0;
+            finaleFocusX = enemySpawns[idx][0];
+            finaleFocusY = enemySpawns[idx][1];
+            // Face the hare toward the survivor (the bunny idle art reads as facing left, so
+            // we mirror it when the survivor is to the right of the spawn point).
+            hareFacingRight = player != null && player.getX() > enemySpawns[idx][0];
+        }
+        finaleFocus = 2;
+        startScriptedDialogue(FINALE_HARE_LINES, this::finaleEnd);
+    }
+
+    /**
+     * Ends the Harebinger intro (the Wave Two → Three finale): the hare stays on the field as
+     * Wave Three's boss, so we clear the cinematic camera/rainbow flags but keep
+     * {@link #hareSpawned} true, then hand control back and launch Wave Three.
+     */
+    private void finaleEnd() {
+        finaleActive = false;
+        finaleFocus = 0;
+        finaleRainbowToken = null;
+        // NOTE: deliberately do NOT clear hareSpawned — the Harebinger is the Wave Three boss.
+        beginWaveThree();
+    }
+
+    /** Index into {@link #enemySpawns} where the finale Harebinger was dropped. */
+    private int hareSpawnIndex = 0;
 
     /**
      * Launches Wave Two: re-arms the spawn director (so zombies keep dropping for the
@@ -6635,6 +6870,69 @@ class GamePanel extends JPanel implements Runnable {
         waveReleased = true;
         powerUpFirstDropDone = false; // guarantee a power-up on this wave's first kill
         spawnWitchWithScreech();
+    }
+
+    /**
+     * Launches Wave Three: the Harebinger finale just ended with the hare dropped on the field
+     * (hareSpawned is still true, so the boss stays visible and idle-animating during play).
+     * Fires the "Wave Three: The Harebinger" banner + countdown and hands control back to the
+     * survivor. The timed horde director stays off for waveNumber >= 2, so the Harebinger is
+     * the focal threat of this wave rather than a zombie refill.
+     */
+    private void beginWaveThree() {
+        waveNumber = 3;
+        waveBannerText = "Wave Three: The Harebinger";
+        waveCountdownMs = WAVE3_COUNTDOWN_MS;
+        waveOverlayActive = true;
+        waveOverlayMillis = 0;
+        // Reset the wave clock (director is gated off for waveNumber >= 2, so no auto-refill).
+        waveElapsedMillis = 0;
+        waveSpawnTimerMillis = WAVE_SPAWN_EVERY_MS;
+        waveSpawnCursor = 0;
+        waveReleased = true;
+        powerUpFirstDropDone = false; // guarantee a power-up on this wave's first kill
+        // The Harebinger is already on the field (finaleEnd kept hareSpawned true); restore control.
+        input.setLocked(false);
+    }
+
+    /**
+     * Wave Two finale: the 1:30 countdown just ran out (and the overlay has faded). Every
+     * witch AND every zombie on the field is wiped (they play their death + vanish), then the
+     * full Harebinger cinematic runs — the {@code ???} concedes, the survivor demands a
+     * confrontation, the {@code ???} announces the Harebinger, and the Harebinger drops onto
+     * the field to speak. That is exactly the dialogue-first-then-spawn ordering the run needs
+     * for Wave Three. Idempotent via {@link #waveTwoFinished} so the wave clock can never
+     * re-trigger it.
+     */
+    private void startWaveTwoFinale() {
+        if (waveTwoFinished) {
+            return;
+        }
+        waveTwoFinished = true;
+        // Arm the cinematic camera + freeze the survivor for the cutscene.
+        finaleActive = true;
+        finaleFocus = 0;
+        hareSpawned = false;
+        finaleRainbowToken = null;
+        hareAnimMillis = 0;
+        input.setLocked(true);
+        // The ??? wipes the whole field: every witch and zombie is put down (death animation
+        // + vanish), summons and in-flight bolts are dropped, and the witch-ref is cleared so
+        // the camera/parry-homing stop chasing a corpse. waveTwoFinished + the respawn gate
+        // keep respawnWitchesIfNeeded from re-seeding witches during the cutscene.
+        for (Enemy e : enemySlots) {
+            if (e != null) {
+                e.kill();
+            }
+        }
+        extraEnemies.clear();
+        witchProjectiles.clear();
+        summonFx.clear();
+        impactFx.clear();
+        witchRef = null;
+        // Run the Harebinger intro over the clearing field: concede → let-go → survivor →
+        // silence → announce → hare arrives (drops + speaks) → beginWaveThree().
+        finaleBeatConcede();
     }
 
     /**
@@ -6670,6 +6968,11 @@ class GamePanel extends JPanel implements Runnable {
      */
     private void respawnWitchesIfNeeded() {
         if (waveNumber != 2 || witchSheet == null || enemySlots.length == 0) {
+            return;
+        }
+        // The Wave Two finale has wiped the field and is playing its dialogue: stop
+        // re-seeding the witch pair so the field stays clear for the cutscene.
+        if (waveTwoFinished) {
             return;
         }
         // Wait until every witch (alive or dying) has cleared the field.
@@ -6806,10 +7109,21 @@ class GamePanel extends JPanel implements Runnable {
         waveDirectorArmed = false;
         waveReleased = false;
         waveOneFinished = false;
+        waveTwoFinished = false;
         witchSpawned = false;
         witchRef = null;
         witchScreechActive = false;
         witchPhase = 0;
+        // Reset the Wave One finale (Harebinger) cinematic.
+        finaleActive = false;
+        finaleFocus = 0;
+        hareSpawned = false;
+        hareFacingRight = false;
+        hareAnimMillis = 0;
+        hareSpawnIndex = 0;
+        finaleRainbowToken = null;
+        finaleFocusX = 0.0;
+        finaleFocusY = 0.0;
         // Reset the intro / dialogue machinery.
         scriptedDialogue = false;
         scriptedScript = null;
@@ -7006,6 +7320,26 @@ class GamePanel extends JPanel implements Runnable {
             int lineX = centerX - lineW / 2;
             drawPixelTextWavy(g2d, seg, lineX, lineTop, cell,
                     new java.awt.Color(236, 240, 248), show, seconds, li, amp);
+            // Finale: paint the announced word ("Harebinger") in animated rainbow over the
+            // normal (white) wavy glyphs, matching the same per-char wave offset and reveal.
+            if (finaleRainbowToken != null) {
+                int tokIdx = seg.indexOf(finaleRainbowToken);
+                if (tokIdx >= 0) {
+                    int tokEnd = tokIdx + finaleRainbowToken.length();
+                    for (int i = tokIdx; i < tokEnd && i < show; i++) {
+                        char ch = seg.charAt(i);
+                        if (ch == ' ') {
+                            continue;
+                        }
+                        float hue = (((i - tokIdx) * 0.12f + dialogueLineMillis / 1000f * 0.6f) % 1f + 1f) % 1f;
+                        java.awt.Color rc = java.awt.Color.getHSBColor(hue, 0.95f, 1f);
+                        rc = new java.awt.Color(rc.getRed(), rc.getGreen(), rc.getBlue(),
+                                (int) (255 * boxAlpha));
+                        int dy = (int) Math.round(Math.sin(seconds * 2f + i * 0.5f + li * 1.0f) * amp);
+                        drawGlyph(g2d, ch, lineX + i * charAdv, lineTop + dy, cell, rc);
+                    }
+                }
+            }
             budget -= seg.length();
             if (budget < 0) {
                 break;
