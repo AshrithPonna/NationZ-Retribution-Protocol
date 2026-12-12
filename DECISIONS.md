@@ -20,20 +20,36 @@ With the three aforementioned ideas of **changed game logistics, applicable rule
 | #4 | Creating Weapon Sprites (w/anims + reload abilities) | Eyes/Clicks (viewing sprites and animations in window and via inputs) 
 | #5 | Adding Weapon Chest Sprites (w/anims) | Eyes/Clicks (viewing sprites and animations in window and via inputs)
 | #6 | Adding Wave System | Eyes/Time (more and more zombie hordes each wave; indicative of difficulty increases-viewed on window and during gameplay)
-| #7 | Adding Time System | Eyes/Time (dependent on waves, which is differentiated based on enemy types)
+| #7 | Adding Time System | Eyes/Time (visibility decreases in the night, which is when waves occur-viewed on window and during gameplay)
 | #8 | Adding Boundaries | Eyes/Inputs (collision prevention viewed on window and via client sprite movement)
 | #9 | Creating Enemy Sprites (2 Types) | Eyes/Inputs (viewing enemy sprites on screen and via attacks from them to client sprite)
 | #10 | Adding Coin Sprites (w/anims) | Eyes/Movement (coin collection viewed on window via collected based on input and sprite disappearance)
-| #11 | Adding Weapon UI (w/image swapping updates) | Eyes (UI viewed on window, especially relevant changes)
-| #12 | Adding Death Occurrence + Restart Screen| Eyes (visual indicators and death screen viewed on screen)
-| #13 | Adding Title Screen | Eyes (visual observation of opening screen on window)
-| #14 | Adding Additional UI (Coin, Health, and Time) | Eyes (UI viewed on window, especially relevant changes)
-| #15 | Adding Power-Up Sprite (w/anims) | Eyes/Run (disappearance of sprites indicate power-up collection; this is based off of visibility of window and sprite movement)
-| #16 (COMING SOON) | Adding QoL Finalities (sound effects + music) | Ears (music and auditory indicators are apparent to the client during relevant moments)
+| #11 | Adding Shop Sprite (w/dialogue + anims) | Eyes/Movement (shop viewed on window via interaction based on inputs)
+| #12 | Adding Weapon UI (w/image swapping updates) | Eyes (UI viewed on window, especially relevant changes)
+| #13 | Adding Death Occurrence + Restart Screen| Eyes (visual indicators and death screen viewed on screen)
+| #14 | Adding Title Screen | Eyes (visual observation of opening screen on window)
+| #15 | Adding Additional UI (Coin, Health, and Time) | Eyes (UI viewed on window, especially relevant changes)
+| #16 | Adding Power-Up Sprite (w/anims) | Eyes/Run (disappearance of sprites indicate power-up collection; this is based off of visibility of window and sprite movement)
+| #17 | Adding QoL Finalities (sound effects + music) | Ears (music and auditory indicators are apparent to the client during relevant moments)
 | #17 | Activating Power-Ups | Eyes/Experience (power-up effects alter gameplay, which is visible in window and during gameplay)
 | #18 | Adding Time Constraint (to power-ups) | Eyes/Time/Experience (power-up effects are viewed on screen and when they are removed by visual indicators; after a certain amount of time, the effect experience, and during the experience, this is seen.
-## Tour Logo TODO
+
+## Tour Log
+`The entries below are representative of where the requirements for the project are actually located.`
+**| Requirement | Location |**
+| :-- | :-- | 
+| Title Screen | Initial Window |
+| Win/Lose System | Progression (player will git hit by zombies and die, or progress through waves and win) |
+| Restarting | Death Screen (button to prompt for a restart after death) |
+| Status Elements | UI (can be seen during wave progression) | 
+| Player Controls | Wave Progression (inputs move the character accordingly based on direction) | 
+| Opponents | Wave Progression (based on waves, enemies spawn, a zombie and a mutated variant; zombies have melee hits, mutated variants have projectiles) |
+| Three External Factors | Progression (player can parry attacks ('F'), collect coins, and additionally encounter an invisible map border) |
+| Three Rounds | Progression (player encounters zombies in wave one, mutated variants in wave 2, and a combination in wave 3, with difficulty increasing by enemy count) |
+| Sprite Integration | Visibility/Progression (on the screen, the main character, and all relevant enemies and their attacks are portrayed as animated sprites) |
+| Animation Occurrence | Visibility/Progression (all enemies in each wave have movement animations, in addition to the main character; additionally, attacks are animated) |
+| Skipping Technicality | Visibility (on the window, during wave progression, buttons to skip to corresponding waves can be viewed and clicked accordingly) |
+| Code | Visibility/Analysis (unit tests are visible in the codebase, with ending file names matching "__Test.java") |
 
 ## Asset Credits TODO
-
 
