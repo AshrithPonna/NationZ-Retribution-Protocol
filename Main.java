@@ -2810,7 +2810,7 @@ class GamePanel extends JPanel implements Runnable {
 
     // TEMP: hover coordinate readout (in map-image pixel space, the same units
     // the Player(worldX, worldY, ...) constructor uses). Toggle with the H key.
-    private volatile boolean showCoords = true;
+    private volatile boolean showCoords = false; // debug overlay stays off by default
     private volatile int mousePanelX = -1;
     private volatile int mousePanelY = -1;
 
@@ -3173,7 +3173,7 @@ class GamePanel extends JPanel implements Runnable {
     };
 
     /** Teleport cadence and the witch-summon cadence (ms). */
-    private static final int BOSS_TELEPORT_INTERVAL_MS = 20000;
+    private static final int BOSS_TELEPORT_INTERVAL_MS = 10000;
     private static final int BOSS_WITCH_INTERVAL_MS = 15000;
     /** The boss moves/attacks a beat after teleporting so it isn't instant on arrival. */
     private static final int BOSS_TELEPORT_DURATION_MS = 1200;
@@ -3218,8 +3218,9 @@ class GamePanel extends JPanel implements Runnable {
     private final java.util.List<BossMissile> bossMissiles = new java.util.ArrayList<>();
     private final java.util.List<BossBeam> bossBeams = new java.util.ArrayList<>();
     private final java.util.Random bossRandom = new java.util.Random();
-    /** Cap on how many witches the boss may field at once (avoids flooding the arena). */
-    private static final int BOSS_MAX_WITCHES = 3;
+    /** Cap on how many witches the boss may field at once: exactly one, so the
+     *  survivor faces a single witch instead of an accumulating crowd. */
+    private static final int BOSS_MAX_WITCHES = 1;
     /** Boss health pool: 300 hp (melee chips 10/swing; weapon damage scales with the gun). */
     private static final int BOSS_MAX_HEALTH = 1500;
     /** Damage the survivor's melee swing does to the boss per hit. */
@@ -3388,11 +3389,6 @@ class GamePanel extends JPanel implements Runnable {
     private volatile java.awt.Rectangle deathSkipButtonRect = new java.awt.Rectangle();
     /** QUIT button on the death→reanimate screens (DIALOGUE + MINIGAME) → title screen. */
     private volatile java.awt.Rectangle deathQuitButtonRect = new java.awt.Rectangle();
-    /** TEMP DEBUG: bottom-left "W3" button that jumps straight to Wave Three. */
-    private volatile java.awt.Rectangle debugW3ButtonRect = new java.awt.Rectangle();
-    /** TEMP DEBUG: latched by the EDT click, consumed by the loop thread. */
-    private volatile boolean debugSkipW3Pending = false;
-
     // ---- Victory sequence (after the boss dies) ----
     /** True once the boss's last words finish and the black fade is running. */
     private boolean victoryFadeStarted = false;
@@ -3406,6 +3402,8 @@ class GamePanel extends JPanel implements Runnable {
     private volatile long introHintMillis = 0;
     /** Countdown (ms) for the post-power-up "lock-on" hint toast. */
     private volatile long targetHintMillis = 0;
+    /** Latch: the lock-on hint toast shows only on the FIRST accepted power-up of a run. */
+    private boolean targetHintShown = false;
     /** Health restored to the survivor when they reanimate. */
     private static final int REVIVE_HEALTH = 60;
     /** Per-frame drain (fraction/sec) of the heart blood meter while the player idles. */
@@ -4833,8 +4831,11 @@ class GamePanel extends JPanel implements Runnable {
         if (!bossBarActive || barUnder == null || barFill == null || barOver == null) {
             return;
         }
-        // The reveal waits for the wave banner to clear, then eases in over BOSS_BAR_FADE_MS.
-        float a = Math.max(0f, (bossBarMillis - WAVE_BANNER_MS) / (float) BOSS_BAR_FADE_MS);
+        // The reveal waits until the "Wave Three" banner has fully faded out (banner hold
+        // + its fade), so the bar never overlaps the wave text. Then eases in over
+        // BOSS_BAR_FADE_MS.
+        float a = Math.max(0f,
+                (bossBarMillis - (WAVE_BANNER_MS + WAVE_FADE_MS)) / (float) BOSS_BAR_FADE_MS);
         a = Math.min(1f, a);
         if (a <= 0.001f) {
             return;
@@ -5218,11 +5219,6 @@ class GamePanel extends JPanel implements Runnable {
                     // Wave Three: a power-up intro bursts in on a 12 s cadence.
                     tickPowerUpIntroSpawner(deltaMillis);
                 }
-                // TEMP DEBUG: consume a click on the skip-to-Wave-3 button.
-                if (debugSkipW3Pending) {
-                    debugSkipW3Pending = false;
-                    debugSkipToWaveThree();
-                }
                 // The power-up weapon-choice flow runs on its OWN clock: it drives the
                 // collect fly-to-player, the centered reveal, and the Accept/Deny prompt,
                 // and freezes the rest of the world (the block above is gated off) while
@@ -5397,8 +5393,16 @@ class GamePanel extends JPanel implements Runnable {
      */
     private void updatePowerUps(long deltaMillis) {
         int dt = (int) deltaMillis;
-        float px = player != null ? player.getX() : 0f;
-        float py = player != null ? player.getY() : 0f;
+        // The survivor is dead (or the death→reanimate flow is running): freeze the whole
+        // power-up flow here — a collect may not trigger onto a corpse, no reveal or
+        // Accept/Deny prompt may play under the death screen, the buff clock (already
+        // held while dead) stays held, and the reticle stops gliding. On revive the flow
+        // simply resumes (waves two and three clear it outright via clearFieldKeepWitch).
+        if (player == null || player.isDead() || deathPhase != DeathPhase.NONE) {
+            return;
+        }
+        float px = player.getX();
+        float py = player.getY();
 
         // The accepted-power-up buff runs independently of the choice flow (it persists while
         // the world is unfrozen), so tick it on every frame here — EXCEPT while the survivor
@@ -5871,9 +5875,11 @@ class GamePanel extends JPanel implements Runnable {
         }
         // Remember the decision: an Accept grants the timed buff once control returns.
         buffGranted = accept;
-        if (accept) {
-            // Toast: the new weapon locks on by clicking an enemy.
+        if (accept && !targetHintShown) {
+            // Toast: the new weapon locks on by clicking an enemy. Shown only on the
+            // first accepted power-up of the run.
             targetHintMillis = 8000;
+            targetHintShown = true;
         }
         // Map the chosen weapon to its top-sheet column (powerUpChoice is cleared a moment
         // later, before the buff actually starts, so capture it now):
@@ -6005,8 +6011,11 @@ class GamePanel extends JPanel implements Runnable {
         // Wave Three: the swing also connects with the Harebinger when it stands in the
         // facing cone (the boss is bigger, so it gets a slightly longer reach than zombies).
         if (bossLive()) {
+            // Feet-to-feet (exactly like the zombies): measuring against the body centre
+            // inverts the facing cone whenever the survivor stands close, so the swing
+            // could never actually connect with the Harebinger.
             float dx = (float) bossX - player.getX();
-            float dy = ((float) bossY - bossBodyCenterOffset()) - player.getY();
+            float dy = (float) bossY - player.getY();
             float d = (float) Math.sqrt(dx * dx + dy * dy);
             if (d <= MELEE_RANGE + 100f && isInFront(dx, dy, player.getFacing())) {
                 damageBoss(BOSS_MELEE_DAMAGE, player.getX(), player.getY());
@@ -7157,8 +7166,6 @@ class GamePanel extends JPanel implements Runnable {
         paintDialogueBox(g2d, panelW, panelH);
         // SKIP control during the intro dialogue cinematic (same theme as title buttons).
         paintSkipButton(g2d, panelW, panelH);
-        // TEMP DEBUG: skip-to-Wave-3 button (removed for the final build).
-        paintDebugW3Button(g2d, panelW, panelH);
         // Wave One title card + countdown (drawn above everything, centred top).
         paintWaveOverlay(g2d, panelW, panelH);
         // Power-Up weapon-choice overlay (centred reveal + Accept/Deny), topmost.
@@ -7205,24 +7212,6 @@ class GamePanel extends JPanel implements Runnable {
         int margin = 22;
         skipButtonRect = new java.awt.Rectangle(panelW - margin - w, panelH - margin - h, w, h);
         paintPixelButton(g2d, skipButtonRect, "SKIP", 255, false);
-    }
-
-    /**
-     * TEMP DEBUG: a small "W3" button in the bottom-left while in the world that jumps
-     * straight to Wave Three (skipping the Wave One/Two finales). Clicking it latches
-     * {@link #debugSkipW3Pending}, which the game loop consumes on its own thread.
-     */
-    private void paintDebugW3Button(Graphics2D g2d, int panelW, int panelH) {
-        if (!(controlsEnabled && deathPhase == DeathPhase.NONE
-                && powerUpStage == PowerUpStage.NONE && waveNumber < 3)) {
-            debugW3ButtonRect = new java.awt.Rectangle();
-            return;
-        }
-        int w = 72;
-        int h = 44;
-        int margin = 22;
-        debugW3ButtonRect = new java.awt.Rectangle(margin, panelH - margin - h, w, h);
-        paintPixelButton(g2d, debugW3ButtonRect, "W3", 235, false, 3);
     }
 
     /**
@@ -7352,8 +7341,6 @@ class GamePanel extends JPanel implements Runnable {
         drawCoins(g2d);
         // Power-ups (idle on the ground + the one flying into the player) sit with coins.
         drawPowerUps(g2d);
-        // The walkable arena's boundary line (world-space, so it tracks the camera).
-        paintArenaBorder(g2d);
     }
 
     /**
@@ -8200,6 +8187,7 @@ class GamePanel extends JPanel implements Runnable {
         waveOverlayMillis = 0;
         // First-time control toast: how to attack / block.
         introHintMillis = 8000;
+        targetHintShown = false; // the lock-on toast re-arms for the new run
     }
 
     /**
@@ -8228,6 +8216,20 @@ class GamePanel extends JPanel implements Runnable {
         dialogueIndex = 0;
         dialogueLineMillis = 0;
         dialogueActive = true;
+        // Wave Three ONLY: the moment the survivor falls, every witch on the field is
+        // put down (they would otherwise swarm the corpse), and the in-flight bolts are
+        // dropped. Waves one and two keep their horde exactly as it was.
+        if (waveNumber == 3) {
+            for (Enemy e : enemySlots) {
+                if (e != null && e.witchMode) {
+                    e.kill();
+                }
+            }
+            witchProjectiles.clear();
+            witchRef = null;
+            witchScreechActive = false;
+            witchPhase = 0;
+        }
         input.setLocked(true);
         // Drop the buff's "time's almost up" body flicker: the buff timer is frozen for the
         // whole death phase (see updatePowerUps), and re-arming this flag every frame would
@@ -8288,6 +8290,9 @@ class GamePanel extends JPanel implements Runnable {
                 // bring the survivor back WITH the "welcome back" line starting together.
                 if (deathPhaseMillis >= RETURN_GAP_MS) {
                     player.revive(REVIVE_HEALTH, RESUME_FREEZE_MS);
+                    // A power-up buff was frozen while the survivor was dead, so its
+                    // weapon top never reverted to the melee one: restore it on revive.
+                    player.setWeaponTop(0);
                     deathOverlayMillis = 0;
                     heartFill = 0f;
                     // Wave Two: wipe the witch's zombies/summons/bolts (but keep the boss)
@@ -8547,6 +8552,13 @@ class GamePanel extends JPanel implements Runnable {
      * the focal threat of this wave rather than a zombie refill.
      */
     private void beginWaveThree() {
+        // Idempotent: the parked hareArriveNext beat (finaleEnd) can fire a second time —
+        // e.g. when the debug skip-to-Wave-3 button runs the finale's last beat directly
+        // AND the parked beat later runs the Harebinger's arrival line. Re-entering here
+        // reset waveOverlayMillis and replayed the "Wave Three" banner. Launch once.
+        if (waveNumber >= 3) {
+            return;
+        }
         waveNumber = 3;
         waveBannerText = "Wave Three: The Harebinger";
         // No countdown timer for this wave — the boss health bar replaces it — so the wave
@@ -8593,40 +8605,6 @@ class GamePanel extends JPanel implements Runnable {
         powerUpIntroClockMs = 0;
         // The Harebinger is already on the field (finaleEnd kept hareSpawned true); restore control.
         input.setLocked(false);
-    }
-
-    /**
-     * TEMP DEBUG: jump straight to Wave Three from anywhere in an active run. Wipes the
-     * field (zombies/witches/projectiles/boss projectiles), marks waves one and two
-     * finished, then runs the finale's spawn beat and hands off to beginWaveThree.
-     */
-    private void debugSkipToWaveThree() {
-        if (bossActive || waveNumber >= 3) {
-            return; // already there (or the boss is mid-fight)
-        }
-        for (int i = 0; i < enemySlots.length; i++) {
-            if (enemySlots[i] != null) {
-                enemySlots[i].kill();
-                enemySlots[i] = null;
-                respawnTimers[i] = -2;
-            }
-        }
-        extraEnemies.clear();
-        witchProjectiles.clear();
-        summonFx.clear();
-        impactFx.clear();
-        bossMissiles.clear();
-        bossBeams.clear();
-        waveOneFinished = true;
-        waveTwoFinished = true;
-        witchSpawned = false;
-        witchRef = null;
-        witchScreechActive = false;
-        witchPhase = 0;
-        finaleActive = true;
-        input.setLocked(true);
-        finaleBeatHareArrives();
-        finaleEnd();
     }
 
     /**
@@ -8873,6 +8851,7 @@ class GamePanel extends JPanel implements Runnable {
         bossIdleAnimMs = 0;
         introHintMillis = 0;
         targetHintMillis = 0;
+        targetHintShown = false;
         coinsCollected = 0;
         bossBarMillis = 0;
         bossHealthRatio = 1f;
@@ -10139,16 +10118,27 @@ class GamePanel extends JPanel implements Runnable {
             "NATIONZ: RETRIBUTION PROTOCOL",
             "A CS18000 Project (Iteration 5)",
             "PROGRAMMER: Ashrith Ponna, Qwen3, Qwen3-Small",
-            "ART: Boss (CursedLake), Witch/Zombie (Stealthix), Map (PTDesigns), Effects (Nerijs), Coin (Sevencrane), Time (Zoedoz), & Heart/Health Bar (Khurdbeen)",
+            "ART:",
+            "- Boss (CursedLake)",
+            "- Witch/Zombie (Stealthix)",
+            "- Map (PTDesigns)",
+            "- Effects (Nerijs)",
+            "- Coin (SEVENCRANE)",
+            "- Time (Zoedoz)",
+            "- Survivor (CC0)",
+            "- Heart/Health Bar (Khurdbeen)",
             "THANKS FOR PLAYING, HAVE A GOOD DAY!",
         };
         int rowCell = 3;
-        int y = (int) (panelH * 0.34);
+        int y = (int) (panelH * 0.30);
+        int bulletX = (int) (panelW * 0.18);
         for (String e : lines) {
-            int ew = e.length() * (6 * rowCell) - rowCell;
-            drawPixelText(g2d, e, panelW / 2 - ew / 2, y, rowCell,
+            // Bullet points + the ART: header are left-aligned; everything else centres.
+            boolean bullet = e.startsWith("- ") || e.equals("ART:");
+            int x = bullet ? bulletX : panelW / 2 - (e.length() * (6 * rowCell) - rowCell) / 2;
+            drawPixelText(g2d, e, x, y, rowCell,
                     new java.awt.Color(210, 214, 226), 0, false, 0, 0);
-            y += 11 * rowCell + 12;
+            y += 11 * rowCell;
         }
         paintBackButton(g2d, panelW, panelH);
     }
@@ -10204,12 +10194,6 @@ class GamePanel extends JPanel implements Runnable {
      */
     public void handlePlayingClick(int mx, int my) {
         java.awt.Point p = new java.awt.Point(mx, my);
-        // TEMP DEBUG: skip-to-Wave-3 button outranks everything (it only exists during
-        // live control, so it cannot conflict with the power-up prompt or death flow).
-        if (debugW3ButtonRect.contains(p)) {
-            debugSkipW3Pending = true;
-            return;
-        }
         // Power-Up weapon-choice prompt outranks everything else (the world is frozen
         // beneath it, so no death/intro clicks are possible while it is up).
         if (powerUpStage == PowerUpStage.CHOOSING) {
