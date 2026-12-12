@@ -36,20 +36,20 @@ With the three aforementioned ideas of **changed game logistics, applicable rule
 
 ## Tour Log
 `The entries below are representative of where the requirements for the project are actually located.`
-**| Requirement | Location |**
+| Requirement | Location |
 | :-- | :-- | 
-| Title Screen | Initial Window (viewed at the beginning)
-| Win/Lose System | Progression (player will git hit by zombies and die, or progress through waves and win) 
-| Restarting | Death Screen (button to prompt for a restart after death) 
-| Status Elements | UI (can be seen during wave progression) 
-| Player Controls | Wave Progression (inputs move the character accordingly based on direction) 
-| Opponents | Wave Progression (based on waves, enemies spawn, a zombie and a mutated variant; zombies have melee hits, mutated variants have projectiles) 
-| Three External Factors | Progression (player can parry attacks ('F'), collect coins, and additionally encounter an invisible map border) 
-| Three Rounds | Progression (player encounters zombies in wave one, mutated variants in wave 2, and a combination in wave 3, with difficulty increasing by enemy count) 
-| Sprite Integration | Visibility/Progression (on the screen, the main character, and all relevant enemies and their attacks are portrayed as animated sprites) 
-| Animation Occurrence | Visibility/Progression (all enemies in each wave have movement animations, in addition to the main character; additionally, attacks are animated) 
-| Skipping Technicality | Visibility (on the window, during wave progression, buttons to skip to corresponding waves can be viewed and clicked accordingly) 
-| Code | Visibility/Analysis (unit tests are visible in the codebase, with ending file names matching "__Test.java") 
+| Title Screen | Initial Window (viewed at the beginning) |
+| Win/Lose System | Progression (player will get hit by zombies and die, or progress through waves and win) |
+| Restarting | Death Screen (button to prompt for a restart after death) |
+| Status Elements | UI (can be seen during wave progression) |
+| Player Controls | Wave Progression (inputs move the character accordingly based on direction) |
+| Opponents | Wave Progression (based on waves, enemies spawn, a zombie and a mutated variant; zombies have melee hits, mutated variants have projectiles) |
+| Three External Factors | Progression (player can parry attacks ('F'), collect coins, and additionally encounter an invisible map border) |
+| Three Rounds | Progression (player encounters zombies in wave one, mutated variants in wave 2, and a combination in wave 3, with difficulty increasing by enemy count) | 
+| Sprite Integration | Visibility/Progression (on the screen, the main character, and all relevant enemies and their attacks are portrayed as animated sprites) |
+| Animation Occurrence | Visibility/Progression (all enemies in each wave have movement animations, in addition to the main character; additionally, attacks are animated) |
+| Skipping Technicality | Visibility (on the window, during wave progression, buttons to skip to corresponding waves can be viewed and clicked accordingly) |
+| Code | Visibility/Analysis (unit tests are visible in the codebase, with ending file names matching "__Test.java") |
 
 ## Asset Credits TODO
 
