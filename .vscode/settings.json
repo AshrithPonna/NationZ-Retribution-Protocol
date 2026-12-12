@@ -1,0 +1,7 @@
+{
+  "java.project.sourcePaths": ["."],
+  "java.project.outputPath": "build-ide",
+  "java.project.referencedLibraries": ["junit-platform-console-standalone-1.14.3.jar"],
+  "java.autobuild.enabled": true,
+  "java.compile.nullAnalysis.mode": "disabled"
+}
