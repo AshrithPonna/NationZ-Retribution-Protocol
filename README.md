@@ -41,10 +41,13 @@ Last but not least, have fun!
 ## Technical Stack
 `The entries below correspond to the primary constructors behind this project.`
 
+Primary language: 
 - [x] Java (with relevant classes, methods, and libraries)
 
 ## Asset Credits
 `The entries below correspond to credited assets implemented in this project.`
+
+Creators: 
 - [x] Boss (CursedLake)
 - [x] Witch/Zombie (Stealthix)
 - [x] Map (PTDesigns)
