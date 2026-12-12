@@ -3135,6 +3135,10 @@ class GamePanel extends JPanel implements Runnable {
     private static final String[][] FINALE_HARE_LINES = {
             {"THE HAREBINGER", "The time has arrived."},
     };
+    /** The Harebinger's last words on defeat (camera zoomed in on it). */
+    private static final String[][] BOSS_DEFEAT_LINES = {
+            {"THE HAREBINGER", "NOOOOOO. I'll be back, prepare well."},
+    };
     /** The token in the announcement line that should read as rainbow text. */
     private static final String FINALE_RAINBOW_TOKEN = "Harebinger";
 
@@ -3217,7 +3221,7 @@ class GamePanel extends JPanel implements Runnable {
     /** Cap on how many witches the boss may field at once (avoids flooding the arena). */
     private static final int BOSS_MAX_WITCHES = 3;
     /** Boss health pool: 300 hp (melee chips 10/swing; weapon damage scales with the gun). */
-    private static final int BOSS_MAX_HEALTH = 300;
+    private static final int BOSS_MAX_HEALTH = 600;
     /** Damage the survivor's melee swing does to the boss per hit. */
     private static final int BOSS_MELEE_DAMAGE = 10;
     /** Wave Three spawn point (map px): the Harebinger drops in the lower-left of the arena. */
@@ -3228,12 +3232,22 @@ class GamePanel extends JPanel implements Runnable {
      * player is inside {@link #BOSS_MIN_DIST} and pushes back in when the gap exceeds
      * {@link #BOSS_LEASH}, so it always faces the player and stays reachable.
      */
-    private static final float BOSS_MIN_DIST = 300f;
+    private static final float BOSS_MIN_DIST = 200f;
     private static final float BOSS_LEASH = 600f;
     /** Boss walk speed (map px/s). Under the player's 320 so the survivor can close in. */
-    private static final float BOSS_MOVE_SPEED = 240f;
+    private static final float BOSS_MOVE_SPEED = 130f;
+    /**
+     * The boss does not back off every frame: it holds its ground for a random
+     * BEAT, then retreats for a random BEAT, alternating — "moving back sometimes".
+     */
+    private static final long BOSS_BEAT_MIN_MS = 1200;
+    private static final long BOSS_BEAT_MAX_MS = 3200;
     /** How long (ms) the boss death fade plays before it is cleared from the field. */
     private static final int BOSS_DEATH_FADE_MS = 1400;
+    /** ms per frame of the boss walk animation (slow, heavy steps). */
+    private static final int BOSS_WALK_FRAME_MS = 200;
+    /** The black fade that runs after the boss's last words, before the victory screen. */
+    private static final int VICTORY_FADE_MS = 1200;
     /** ms after a hit during which the boss flashes red. */
     private static final int BOSS_HIT_FLASH_MS = 150;
     /** Witch-summon gate: the boss only starts summoning this far into Wave Three. */
@@ -3244,14 +3258,16 @@ class GamePanel extends JPanel implements Runnable {
     private static final int BOSS_CLAW_INDICATOR_MS = 900;
     /** ms per telegraph frame (AttackIndicatorBoss, 4 frames). */
     private static final int BOSS_CLAW_INDICATOR_FRAME_MS = 225;
-    /** ms the BossAttack swing animation plays. */
-    private static final int BOSS_CLAW_SWING_MS = 520;
-    /** ms per swing frame (BossAttack, 6 frames). */
-    private static final int BOSS_CLAW_SWING_FRAME_MS = 86;
+    /** ms per frame while the BossAttack strip cycles during the linear travel. */
+    private static final int BOSS_CLAW_TRAVEL_FRAME_MS = 86;
+    /** Speed (map px/s) of the travelling claw projectile. */
+    private static final float BOSS_CLAW_PROJ_SPEED = 520f;
+    /** Max travel (map px) from the boss before the claw dissipates unhitted. */
+    private static final float BOSS_CLAW_MAX_DIST = 720f;
+    /** Distance (map px) from the claw head at which it connects with the survivor. */
+    private static final float BOSS_CLAW_HEAD_RADIUS = 70f;
     /** ms per impact frame (BossAttackImpact, 8 frames). */
     private static final int BOSS_CLAW_IMPACT_FRAME_MS = 85;
-    /** Distance (map px) from the locked strike point at which the claw connects. */
-    private static final float BOSS_CLAW_HIT_RADIUS = 150f;
     /**
      * How far in front of the boss (toward the player) the claw's strike point — and thus
      * its AttackIndicatorBoss telegraph — is locked, so the cue reads as coming from the
@@ -3278,7 +3294,7 @@ class GamePanel extends JPanel implements Runnable {
     private static final int BOSS_MELEE_DAMAGE_TO_PLAYER = Player.MAX_HEALTH / 4;
     private static final int BOSS_METEOR_DAMAGE = Player.MAX_HEALTH / 4;
 
-    enum BossClawPhase { IDLE, INDICATOR, SWING }
+    enum BossClawPhase { IDLE, INDICATOR, TRAVEL }
     enum BossMeteorPhase { IDLE, TARGET, FALL }
 
     /** Boss health (loop-thread only); the bar reads bossHealthRatio. */
@@ -3291,6 +3307,16 @@ class GamePanel extends JPanel implements Runnable {
     private int bossHitFlashMs = 0;
     /** Total ms the boss has been alive in Wave Three (drives the witch gate). */
     private long bossWaveElapsedMs = 0;
+    /** Current locomotion beat: true = holding, false = backing off (random durations). */
+    private boolean bossBeatHolding = true;
+    /** ms left in the current locomotion beat. */
+    private long bossBeatRemainingMs = 0;
+    /** True on the frame the boss actually stepped (walk art) vs. holding (idle art). */
+    private boolean bossMovingNow = false;
+    /** ms accumulator for the boss walk animation (ticks only while stepping). */
+    private long bossWalkAnimMs = 0;
+    /** ms accumulator for the boss idle animation (ticks only while standing). */
+    private long bossIdleAnimMs = 0;
     /** ms accumulator for the 15 s claw cycle. */
     private long bossMeleeClockMs = 0;
     /** ms accumulator for the 20 s meteor cycle. */
@@ -3306,6 +3332,13 @@ class GamePanel extends JPanel implements Runnable {
     private long bossClawImpactMs = -1;
     private float bossClawImpactX = 0f;
     private float bossClawImpactY = 0f;
+    /** Claw projectile origin (the boss body centre) locked when it launches. */
+    private float bossClawOrigX = 0f;
+    private float bossClawOrigY = 0f;
+    /** Locked launch angle (radians) of the travelling claw. */
+    private double bossClawAng = 0.0;
+    /** How far (map px) the claw has travelled from its origin. */
+    private float bossClawProjDist = 0f;
     /** Current meteor phase. */
     private BossMeteorPhase bossMeteorPhase = BossMeteorPhase.IDLE;
     /** ms within the current meteor phase. */
@@ -3355,6 +3388,24 @@ class GamePanel extends JPanel implements Runnable {
     private volatile java.awt.Rectangle deathSkipButtonRect = new java.awt.Rectangle();
     /** QUIT button on the death→reanimate screens (DIALOGUE + MINIGAME) → title screen. */
     private volatile java.awt.Rectangle deathQuitButtonRect = new java.awt.Rectangle();
+    /** TEMP DEBUG: bottom-left "W3" button that jumps straight to Wave Three. */
+    private volatile java.awt.Rectangle debugW3ButtonRect = new java.awt.Rectangle();
+    /** TEMP DEBUG: latched by the EDT click, consumed by the loop thread. */
+    private volatile boolean debugSkipW3Pending = false;
+
+    // ---- Victory sequence (after the boss dies) ----
+    /** True once the boss's last words finish and the black fade is running. */
+    private boolean victoryFadeStarted = false;
+    /** ms into the victory fade (0..VICTORY_FADE_MS). */
+    private long victoryFadeMillis = 0;
+    /** Clock for the victory screen (title-style; advances in GameState.VICTORY). */
+    private volatile long victoryMillis = 0;
+    private volatile java.awt.Rectangle victoryRestartRect = new java.awt.Rectangle();
+    private volatile java.awt.Rectangle victoryQuitRect = new java.awt.Rectangle();
+    /** Countdown (ms) for the post-intro "Press E to attack" hint toast. */
+    private volatile long introHintMillis = 0;
+    /** Countdown (ms) for the post-power-up "lock-on" hint toast. */
+    private volatile long targetHintMillis = 0;
     /** Health restored to the survivor when they reanimate. */
     private static final int REVIVE_HEALTH = 60;
     /** Per-frame drain (fraction/sec) of the heart blood meter while the player idles. */
@@ -3575,7 +3626,7 @@ class GamePanel extends JPanel implements Runnable {
      * loop thread; the button rects are derived from the panel size on the EDT so paint
      * and click handling agree.
      */
-    enum GameState { TITLE, UPDATE_LOG, CREDITS, TRANSITION, PLAYING }
+    enum GameState { TITLE, UPDATE_LOG, CREDITS, TRANSITION, PLAYING, VICTORY }
     private volatile GameState state = GameState.TITLE;
 
     /** Narrator bunny sprite frames: row 2 of the sheet = idle loop, row 3 = walk loop. */
@@ -3800,8 +3851,8 @@ class GamePanel extends JPanel implements Runnable {
      * rotated toward it); the impact PNG is an 8x2 burst played where the shot lands.
      *
      * <ul>
-     *   <li>Sniper — SniperAttackAsset (4x1) / SniperImpactAsset (8x2): 0.75s/shot, instakill,
-     *       fast pinpoint round.</li>
+     *   <li>Sniper — SniperAttackAsset (4x1) / SniperImpactAsset (8x2): 0.75s/shot, 75 dmg,
+     *       fast pinpoint round (no instakill — the boss needs many shots).</li>
      *   <li>Submachine — SubmachineAttackAsset (7x1) / SubmachineImpactAsset (8x2): sprays,
      *       2 hp per bullet.</li>
      *   <li>Missile — MissileAttackAsset (6x1) / MissileAttackImpactAsset (8x2): 0.5s/shot,
@@ -3810,8 +3861,7 @@ class GamePanel extends JPanel implements Runnable {
      */
     private void loadWeaponFx() {
         sniperDef.fireMs = 750; // 0.75s between shots
-        sniperDef.damage = 9999; // instakill — overwhelms any enemy's health bar (incl. witch)
-        sniperDef.instakill = true;
+        sniperDef.damage = 75; // 8 shots to the 600 hp boss; still strong on mobs
         sniperDef.projSpeed = 1150f;
         sniperDef.projDraw = 96;
         sniperDef.projFrameMs = 60;
@@ -4080,7 +4130,7 @@ class GamePanel extends JPanel implements Runnable {
     }
 
     /**
-     * Applies damage to the boss: decrements its 300 hp pool, flashes it red, and triggers
+     * Applies damage to the boss: decrements its 600 hp pool, flashes it red, and triggers
      * the death fade (then field clear) at zero. Loop-thread only.
      */
     private void damageBoss(int amount, float sx, float sy) {
@@ -4093,8 +4143,52 @@ class GamePanel extends JPanel implements Runnable {
             bossHealth = 0;
             bossDefeated = true;
             bossDeathClockMs = 0;
+            beginBossDefeatSequence();
         }
         bossHealthRatio = Math.max(0f, bossHealth / (float) BOSS_MAX_HEALTH);
+    }
+
+    /**
+     * The boss is dead: lock control, wipe the field (done on the defeat clock), zoom
+     * the camera in on it, and play its last words. When the dialogue finishes the
+     * screen fades to black like the power-up screen, then hands off to the victory
+     * screen (coins stat + restart/quit).
+     */
+    private void beginBossDefeatSequence() {
+        input.setLocked(true);
+        controlsEnabled = false;
+        // Camera zoom on the boss (the finale focus == 2 path).
+        finaleActive = true;
+        finaleFocus = 2;
+        finaleFocusX = bossX;
+        finaleFocusY = bossY;
+        startScriptedDialogue(BOSS_DEFEAT_LINES, () -> {
+            finaleActive = false;
+            finaleFocus = 0;
+            victoryFadeStarted = true;
+            victoryFadeMillis = 0;
+        });
+    }
+
+    /** Every other mob on the field dies the moment the boss falls. */
+    private void wipeFieldOnBossDeath() {
+        for (int i = 0; i < enemySlots.length; i++) {
+            if (enemySlots[i] != null) {
+                enemySlots[i].kill();
+                enemySlots[i] = null;
+                respawnTimers[i] = -2;
+            }
+        }
+        for (int i = extraEnemies.size() - 1; i >= 0; i--) {
+            extraEnemies.get(i).kill();
+            extraEnemies.remove(i);
+        }
+        witchRef = null;
+        witchSpawned = false;
+        witchScreechActive = false;
+        witchProjectiles.clear();
+        summonFx.clear();
+        impactFx.clear();
     }
 
     /** Advances the one-shot impact bursts and drops finished ones. */
@@ -4524,6 +4618,12 @@ class GamePanel extends JPanel implements Runnable {
         if (hareSpawned) {
             hareAnimMillis += deltaMillis;
             hareSpawnMillis += (long) deltaMillis;
+            // Boss anim: walk frames only while stepping, idle frames while holding.
+            if (bossMovingNow) {
+                bossWalkAnimMs += deltaMillis;
+            } else {
+                bossIdleAnimMs += deltaMillis;
+            }
         }
         // Count down the arrival hold; when the BossTeleport + fade-in + shrink finishes, run
         // the parked beat (the Harebinger then speaks its line and the finale hands to Wave 3).
@@ -4551,7 +4651,7 @@ class GamePanel extends JPanel implements Runnable {
      * The burst is drawn after the hare so the light wraps its feet.
      */
     private void paintFinaleHare(Graphics2D g2d) {
-        if (bunnyIdleFrames.isEmpty()) {
+        if (bunnyIdleFrames.isEmpty() && bunnyWalkFrames.isEmpty()) {
             return;
         }
         // The boss stands at (and teleports around) its world position; the finale seeds
@@ -4579,9 +4679,26 @@ class GamePanel extends JPanel implements Runnable {
         double mapH = HARE_MAP_H + (HARE_TARGET_MAP_H - HARE_MAP_H) * eased;
         int drawH = Math.max(1, (int) Math.round(mapH * scale));
 
-        BufferedImage frame = bunnyIdleFrames.get(0);
-        int fi = (int) ((hareAnimMillis / BUNNY_FRAME_MS) % bunnyIdleFrames.size());
-        frame = bunnyIdleFrames.get(Math.min(fi, bunnyIdleFrames.size() - 1));
+        // The boss uses the row-3 walk frames (4 images) so its legs animate while it
+        // kites around the arena; the walk art faces RIGHT, so it is mirrored when the
+        // survivor is on the boss's LEFT (hareFacingRight == false).
+        // Walk frames (row 3) only while the boss is stepping; idle frames (row 2)
+        // while it holds. Each animation has its own clock so neither jumps on switch.
+        boolean walking = bossMovingNow && !bunnyWalkFrames.isEmpty();
+        java.util.List<BufferedImage> bossFrames;
+        long animMs;
+        int frameMs;
+        if (walking) {
+            bossFrames = bunnyWalkFrames;
+            animMs = bossWalkAnimMs;
+            frameMs = BOSS_WALK_FRAME_MS;
+        } else {
+            bossFrames = bunnyIdleFrames.isEmpty() ? bunnyWalkFrames : bunnyIdleFrames;
+            animMs = bossIdleAnimMs;
+            frameMs = BUNNY_FRAME_MS;
+        }
+        int fi = (int) ((animMs / frameMs) % bossFrames.size());
+        BufferedImage frame = bossFrames.get(Math.min(fi, bossFrames.size() - 1));
         // Flash red while a hit is registering.
         if (bossHitFlashMs > 0) {
             frame = bossHitTint(frame);
@@ -4592,7 +4709,7 @@ class GamePanel extends JPanel implements Runnable {
         int sx = cx - drawW / 2;
         int sy = groundY - drawH;
         if (alpha > 0.001f) {
-            if (hareFacingRight) {
+            if (!hareFacingRight) {
                 java.awt.geom.AffineTransform old = g2d.getTransform();
                 g2d.translate(sx + drawW, sy);
                 g2d.scale(-1.0, 1.0);
@@ -4702,7 +4819,7 @@ class GamePanel extends JPanel implements Runnable {
     private static final int BOSS_BAR_FADE_MS = 900;
     /** Horizontal insets + height of the stretched boss bar. */
     private static final int BOSS_BAR_SIDE_MARGIN = 60;
-    private static final int BOSS_BAR_TOP = 34;
+    private static final int BOSS_BAR_TOP = 78;
     private static final int BOSS_BAR_MAX_W = 820;
     private static final int BOSS_BAR_CELL = 3; // title pixel-text cell size
 
@@ -5023,9 +5140,26 @@ class GamePanel extends JPanel implements Runnable {
                 if (transitionMillis >= TRANSITION_MS) {
                     startIntroCinematic();
                 }
+            } else if (state == GameState.VICTORY) {
+                victoryMillis += deltaMillis;
+            } else if (state == GameState.PLAYING && victoryFadeStarted) {
+                // Boss is dead + last words done: fade the world to black, then the
+                // victory screen takes over (title-style).
+                victoryFadeMillis += deltaMillis;
+                if (victoryFadeMillis >= VICTORY_FADE_MS) {
+                    state = GameState.VICTORY;
+                    victoryMillis = 0;
+                }
             }
 
             if (state == GameState.PLAYING && mapImage != null && player != null) {
+                // Hint toasts count down in play time (frozen during overlays).
+                if (introHintMillis > 0) {
+                    introHintMillis = Math.max(0, introHintMillis - deltaMillis);
+                }
+                if (targetHintMillis > 0) {
+                    targetHintMillis = Math.max(0, targetHintMillis - deltaMillis);
+                }
                 // The player always ticks (so the idle animation breathes); control is
                 // gated inside KeyInput, which reports neutral while the intro locks it.
                 player.update(deltaMillis, input, mapImage.getWidth(), mapImage.getHeight());
@@ -5033,7 +5167,8 @@ class GamePanel extends JPanel implements Runnable {
                 // and stay frozen for the whole death→reanimate sequence (including the
                 // 2s resume window where the survivor flickers but the world is paused).
                 if (controlsEnabled && deathPhase == DeathPhase.NONE
-                        && powerUpStage == PowerUpStage.NONE) {
+                        && powerUpStage == PowerUpStage.NONE
+                        && !player.isDead()) {
                     // Update every live zombie. A zombie that has fully vanished drops its
                     // coin, frees its slot, and re-arms that slot's respawn timer. Each clear
                     // counts toward Wave One escalation (more simultaneous zombies over time).
@@ -5082,6 +5217,11 @@ class GamePanel extends JPanel implements Runnable {
                     updateHealthSparkle(deltaMillis);
                     // Wave Three: a power-up intro bursts in on a 12 s cadence.
                     tickPowerUpIntroSpawner(deltaMillis);
+                }
+                // TEMP DEBUG: consume a click on the skip-to-Wave-3 button.
+                if (debugSkipW3Pending) {
+                    debugSkipW3Pending = false;
+                    debugSkipToWaveThree();
                 }
                 // The power-up weapon-choice flow runs on its OWN clock: it drives the
                 // collect fly-to-player, the centered reveal, and the Accept/Deny prompt,
@@ -5731,6 +5871,10 @@ class GamePanel extends JPanel implements Runnable {
         }
         // Remember the decision: an Accept grants the timed buff once control returns.
         buffGranted = accept;
+        if (accept) {
+            // Toast: the new weapon locks on by clicking an enemy.
+            targetHintMillis = 8000;
+        }
         // Map the chosen weapon to its top-sheet column (powerUpChoice is cleared a moment
         // later, before the buff actually starts, so capture it now):
         //   0 = Missile Launcher -> 13,  1 = Sniper -> 12,  2 = Submachine Gun -> 9.
@@ -5864,7 +6008,7 @@ class GamePanel extends JPanel implements Runnable {
             float dx = (float) bossX - player.getX();
             float dy = ((float) bossY - bossBodyCenterOffset()) - player.getY();
             float d = (float) Math.sqrt(dx * dx + dy * dy);
-            if (d <= MELEE_RANGE + 80f && isInFront(dx, dy, player.getFacing())) {
+            if (d <= MELEE_RANGE + 100f && isInFront(dx, dy, player.getFacing())) {
                 damageBoss(BOSS_MELEE_DAMAGE, player.getX(), player.getY());
                 if (currentWeapon != null) {
                     weaponImpacts.add(new WeaponFx(currentWeapon,
@@ -6006,10 +6150,11 @@ class GamePanel extends JPanel implements Runnable {
     // ===================== Wave Three boss-combat tick + attacks =====================
 
     /**
-     * Drives the live Harebinger during Wave Three. Two independent clocks run off the world
-     * delta: a 20 s teleport cycle (the boss blinks to a random in-arena point and taunts, then
-     * performs the next attack in its missiles → summon-witch → beam rotation) and a 15 s cycle
-     * that drops an extra witch onto the field. In-flight missiles and beams are advanced here too.
+     * Drives the live Harebinger during Wave Three. Between blinks the boss kites the player
+     * on foot (hold a stand-off band, occasionally backing off); a 20 s teleport cycle then
+     * blinks it to a random in-arena point (with a taunt) and it performs the next attack in
+     * its missiles → summon-witch → beam rotation on arrival. A 15 s cycle drops an extra
+     * witch onto the field. In-flight missiles and beams are advanced here too.
      *
      * <p>The world keeps ticking during scripted dialogue (the taunt), so the boss stays live and
      * dangerous while it talks. New taunts are suppressed while a dialogue is already on screen.
@@ -6018,13 +6163,17 @@ class GamePanel extends JPanel implements Runnable {
         if (!bossActive) {
             return;
         }
-        // Death fade: once defeated, the boss fades out and is cleared from the field.
+        // Defeat: the boss fades out while its death sequence plays (wipe the field,
+        // zoom in, last words, black fade to the victory screen).
         if (bossDefeated) {
             bossDeathClockMs += deltaMillis;
+            // First frame of the death: every other mob on the field dies.
+            if (bossDeathClockMs <= deltaMillis) {
+                wipeFieldOnBossDeath();
+            }
             if (bossDeathClockMs >= BOSS_DEATH_FADE_MS) {
                 bossActive = false;
                 bossBarActive = false;
-                hareSpawned = false;
                 bossMissiles.clear();
                 bossBeams.clear();
                 bossClawPhase = BossClawPhase.IDLE;
@@ -6041,8 +6190,29 @@ class GamePanel extends JPanel implements Runnable {
             return;
         }
         bossWaveElapsedMs += deltaMillis;
-        // Kite the player (hold a stand-off band) and always face them.
-        updateBossMove(deltaMillis);
+        // Teleport cycle: while a hop is in flight, glide from origin to destination;
+        // on arrival fire the next attack in the rotation. Otherwise, run the 20 s
+        // teleport clock (which starts a hop + taunt) and kite the player on foot.
+        if (bossTeleportMillis >= 0) {
+            bossTeleportMillis += deltaMillis;
+            float t = Math.min(1f, (float) bossTeleportMillis / (float) BOSS_TELEPORT_DURATION_MS);
+            bossX = bossTeleportFromX + (bossTeleportToX - bossTeleportFromX) * t;
+            bossY = bossTeleportFromY + (bossTeleportToY - bossTeleportFromY) * t;
+            bossMovingNow = true; // gliding counts as movement for the anim
+            if (bossTeleportMillis >= BOSS_TELEPORT_DURATION_MS) {
+                bossTeleportMillis = -1;
+                bossMovingNow = false;
+                bossPerformAttack();
+            }
+        } else {
+            bossTeleportClockMs += deltaMillis;
+            if (bossTeleportClockMs >= BOSS_TELEPORT_INTERVAL_MS) {
+                bossTeleportClockMs = 0;
+                bossBeginTeleport();
+            }
+            // Kite the player (hold a stand-off band) and always face them.
+            updateBossMove(deltaMillis);
+        }
         // 15 s claw (melee) cadence: telegraph → swing.
         updateBossClaw(deltaMillis);
         // 20 s meteor cadence: target marker → falling meteor + screen shake.
@@ -6067,21 +6237,21 @@ class GamePanel extends JPanel implements Runnable {
     }
 
     /**
-     * The boss's 15 s melee attack. The boss holds a spot in front of the door, so the
-     * claw is a fixed-arc sweep toward where the player WAS when the telegraph started:
-     * IDLE (15 s) → INDICATOR (AttackIndicatorBoss at the strike point, so the player
-     * knows to move) → SWING (BossAttack strip rotated from the boss's body toward the
-     * strike point); if the player is still there when the swing ends they take
-     * a-quarter-health and the BossAttackImpact burst plays at the strike point.
+     * The boss's 15 s melee attack: IDLE (15 s) → INDICATOR (AttackIndicatorBoss in
+     * front of the boss, so the player knows to move) → TRAVEL (the BossAttack strip
+     * flies in a locked straight line from the boss's body toward where the player was;
+     * if it catches the survivor they take a-quarter-health and the BossAttackImpact
+     * burst plays at the hit point; otherwise it dissipates after {@link #BOSS_CLAW_MAX_DIST}).
      */
     /**
      * Boss locomotion: backs away while the player closes inside {@link #BOSS_MIN_DIST},
      * re-engages when the gap exceeds {@link #BOSS_LEASH}, and faces the player at all
-     * times (the bunny idle art reads as facing left, so it is mirrored when the survivor
-     * is on the boss's right). Position is clamped to the arena.
+     * times (the row-3 walk art faces right, so it is mirrored when the survivor is on
+     * the boss's left). Position is clamped to the arena.
      */
     private void updateBossMove(long deltaMillis) {
         if (player == null || player.isDead()) {
+            bossMovingNow = false;
             return;
         }
         hareFacingRight = player.getX() > bossX;
@@ -6089,22 +6259,44 @@ class GamePanel extends JPanel implements Runnable {
         float dy = (float) bossY - player.getY();
         float dist = (float) Math.sqrt(dx * dx + dy * dy);
         if (dist < 1e-3f) {
+            bossMovingNow = false;
             return;
         }
-        float step = BOSS_MOVE_SPEED * (deltaMillis / 1000f);
-        if (dist < BOSS_MIN_DIST) {
-            // Retreat: run directly away from the player.
+        // "Move back SOMETIMES": alternate random hold/retreat beats. The boss only
+        // actually backs off during a retreat beat AND when the player is close, so
+        // the survivor can still close to melee range and hit it.
+        if (bossBeatRemainingMs > 0) {
+            bossBeatRemainingMs -= deltaMillis;
+            if (bossBeatRemainingMs <= 0) {
+                bossBeatHolding = !bossBeatHolding;
+                bossBeatRemainingMs = randomBeatMs();
+            }
+        }
+        boolean moved = false;
+        boolean retreating = !bossBeatHolding && dist < BOSS_MIN_DIST;
+        if (retreating) {
+            float step = BOSS_MOVE_SPEED * (deltaMillis / 1000f);
             bossX += (dx / dist) * step;
             bossY += (dy / dist) * step;
+            moved = true;
         } else if (dist > BOSS_LEASH) {
-            // Push back in toward the player.
+            // Push back in toward the player (always, to stay reachable).
+            float step = BOSS_MOVE_SPEED * (deltaMillis / 1000f);
             bossX -= (dx / dist) * step;
             bossY -= (dy / dist) * step;
+            moved = true;
         }
+        bossMovingNow = moved; // drives the walk vs. idle animation
         float[] c = { (float) bossX, (float) bossY };
         Arena.clamp(c, 140f);
         bossX = c[0];
         bossY = c[1];
+    }
+
+    /** A random locomotion-beat length between BOSS_BEAT_MIN_MS and BOSS_BEAT_MAX_MS. */
+    private long randomBeatMs() {
+        long span = BOSS_BEAT_MAX_MS - BOSS_BEAT_MIN_MS;
+        return BOSS_BEAT_MIN_MS + (long) (bossRandom.nextFloat() * span);
     }
 
     private void updateBossClaw(long deltaMillis) {
@@ -6138,22 +6330,33 @@ class GamePanel extends JPanel implements Runnable {
             case INDICATOR:
                 bossClawPhaseMs += deltaMillis;
                 if (bossClawPhaseMs >= BOSS_CLAW_INDICATOR_MS) {
-                    bossClawPhase = BossClawPhase.SWING;
+                    // Launch: lock the origin (boss body centre) and the straight-line
+                    // direction so the claw flies toward where the player WAS.
+                    bossClawOrigX = (float) bossX;
+                    bossClawOrigY = (float) bossY - bossBodyCenterOffset();
+                    bossClawAng = Math.atan2(bossClawStrikeY - bossClawOrigY,
+                            bossClawStrikeX - bossClawOrigX);
+                    bossClawProjDist = 0f;
+                    bossClawPhase = BossClawPhase.TRAVEL;
                     bossClawPhaseMs = 0;
                 }
                 break;
-            case SWING:
+            case TRAVEL:
                 bossClawPhaseMs += deltaMillis;
-                if (bossClawPhaseMs >= BOSS_CLAW_SWING_MS) {
-                    // The blow lands: connect if the player never moved out of the arc.
-                    if (player != null && !player.isDead()
-                            && dist(player.getX(), player.getY(),
-                                    bossClawStrikeX, bossClawStrikeY) <= BOSS_CLAW_HIT_RADIUS) {
-                        player.takeDamage(BOSS_MELEE_DAMAGE_TO_PLAYER);
-                        bossClawImpactMs = 0;
-                        bossClawImpactX = bossClawStrikeX;
-                        bossClawImpactY = bossClawStrikeY;
-                    }
+                bossClawProjDist += BOSS_CLAW_PROJ_SPEED * (deltaMillis / 1000f);
+                float hx = bossClawOrigX + (float) Math.cos(bossClawAng) * bossClawProjDist;
+                float hy = bossClawOrigY + (float) Math.sin(bossClawAng) * bossClawProjDist;
+                // The claw connects the moment its head reaches the survivor.
+                if (player != null && !player.isDead()
+                        && dist(player.getX(), player.getY(), hx, hy) <= BOSS_CLAW_HEAD_RADIUS) {
+                    player.takeDamage(BOSS_MELEE_DAMAGE_TO_PLAYER);
+                    bossClawImpactMs = 0;
+                    bossClawImpactX = hx;
+                    bossClawImpactY = hy;
+                    bossClawPhase = BossClawPhase.IDLE;
+                    bossClawPhaseMs = 0;
+                } else if (bossClawProjDist >= BOSS_CLAW_MAX_DIST) {
+                    // Ran out of road: the claw dissipates without a hit.
                     bossClawPhase = BossClawPhase.IDLE;
                     bossClawPhaseMs = 0;
                 }
@@ -6236,9 +6439,9 @@ class GamePanel extends JPanel implements Runnable {
     }
 
     /**
-     * Draws the boss claw FX in world space: the telegraph marker at the locked strike
-     * point (INDICATOR), the rotated swing strip from the boss's body (SWING), and the
-     * one-shot impact burst where the blow connected.
+     * Draws the boss claw FX in world space: the telegraph marker in front of the boss
+     * (INDICATOR), the BossAttack strip flying along its locked straight line (TRAVEL),
+     * and the one-shot BossAttackImpact burst at the point where it connected.
      */
     private void drawBossClawFx(Graphics2D g2d) {
         Object prev = g2d.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
@@ -6248,25 +6451,22 @@ class GamePanel extends JPanel implements Runnable {
             blitFx(g2d, bossClawIndicatorFrames, bossClawIndicatorAspect, BOSS_CLAW_DRAW,
                     BOSS_CLAW_INDICATOR_FRAME_MS, bossClawStrikeX, bossClawStrikeY,
                     (int) bossClawPhaseMs);
-        } else if (bossClawPhase == BossClawPhase.SWING && !bossClawFrames.isEmpty()) {
-            // Rotate the swing strip from the boss body centre toward the strike point.
-            int fi = (int) (bossClawPhaseMs / BOSS_CLAW_SWING_FRAME_MS);
-            if (fi >= bossClawFrames.size()) {
-                fi = bossClawFrames.size() - 1;
-            }
+        } else if (bossClawPhase == BossClawPhase.TRAVEL && !bossClawFrames.isEmpty()) {
+            // The claw heads travel along the locked straight line; anchor the strip's
+            // leading (right) edge on the head so it points in its flight direction.
+            int fi = (int) ((bossClawPhaseMs / BOSS_CLAW_TRAVEL_FRAME_MS) % bossClawFrames.size());
             BufferedImage img = bossClawFrames.get(fi);
-            float bx = (float) bossX;
-            float by = (float) bossY - bossBodyCenterOffset();
-            double ang = Math.atan2(bossClawStrikeY - by, bossClawStrikeX - bx);
+            float hx = bossClawOrigX + (float) Math.cos(bossClawAng) * bossClawProjDist;
+            float hy = bossClawOrigY + (float) Math.sin(bossClawAng) * bossClawProjDist;
             int stripLen = Math.max(1, (int) Math.round(220 * scale));
             int stripH = Math.max(1, (int) Math.round(stripLen * img.getHeight()
                     / (float) img.getWidth()));
-            int sx0 = offsetX + (int) Math.round(bx * scale) + (int) Math.round(40 * scale);
-            int sy0 = offsetY + (int) Math.round(by * scale);
+            int sx0 = offsetX + (int) Math.round(hx * scale);
+            int sy0 = offsetY + (int) Math.round(hy * scale);
             java.awt.geom.AffineTransform old = g2d.getTransform();
             g2d.translate(sx0, sy0);
-            g2d.rotate(ang);
-            g2d.drawImage(img, 0, -stripH / 2, stripLen, stripH, null);
+            g2d.rotate(bossClawAng);
+            g2d.drawImage(img, -stripLen, -stripH / 2, stripLen, stripH, null);
             g2d.setTransform(old);
         }
         // Impact burst (plays at the locked strike point for its full length).
@@ -6940,6 +7140,15 @@ class GamePanel extends JPanel implements Runnable {
         // Wave Three boss health bar (top-centre), drawn over the scene but under the wave
         // overlay/dialogue so the banner reveal reads first.
         paintBossHealthBar(g2d, panelW);
+        // Transient white control hints (post-intro, post-power-up), bottom of screen.
+        if (introHintMillis > 0) {
+            paintTextHint(g2d, "PRESS 'E' TO ATTACK, 'F' TO BLOCK/PARRY.",
+                    panelW, panelH - 110, 3, introHintMillis);
+        }
+        if (targetHintMillis > 0) {
+            paintTextHint(g2d, "CLICK AN ENEMY TO LOCK-ON TARGET.",
+                    panelW, panelH - 110, 3, targetHintMillis);
+        }
 
         if (showCoords) {
             paintCoordOverlay(g2d, panelW, panelH);
@@ -6948,11 +7157,36 @@ class GamePanel extends JPanel implements Runnable {
         paintDialogueBox(g2d, panelW, panelH);
         // SKIP control during the intro dialogue cinematic (same theme as title buttons).
         paintSkipButton(g2d, panelW, panelH);
+        // TEMP DEBUG: skip-to-Wave-3 button (removed for the final build).
+        paintDebugW3Button(g2d, panelW, panelH);
         // Wave One title card + countdown (drawn above everything, centred top).
         paintWaveOverlay(g2d, panelW, panelH);
         // Power-Up weapon-choice overlay (centred reveal + Accept/Deny), topmost.
         paintPowerUpOverlay(g2d, panelW, panelH);
+        // Victory fade: after the boss's last words the world fades to black (the
+        // same wash the power-up screen uses) before the victory screen takes over.
+        if (victoryFadeStarted) {
+            int a = fadeAlpha(victoryFadeMillis, VICTORY_FADE_MS);
+            g2d.setColor(new java.awt.Color(0, 0, 0, a));
+            g2d.fillRect(0, 0, panelW, panelH);
+        }
         g2d.dispose();
+    }
+
+    /**
+     * Centred white pixel-text toast that fades in/out over its first and last 300 ms.
+     * Used for the post-intro control hint and the post-power-up lock-on hint.
+     */
+    private void paintTextHint(Graphics2D g2d, String s, int panelW, int top, int cell,
+                               long remainingMs) {
+        if (remainingMs <= 0) {
+            return;
+        }
+        long elapsed = 8000 - remainingMs;
+        float a = Math.min(1f, (float) Math.min(elapsed, remainingMs) / 300f);
+        int w = s.length() * 6 * cell - cell;
+        drawPixelText(g2d, s, (panelW - w) / 2, top, cell,
+                new java.awt.Color(255, 255, 255, (int) Math.round(255 * a)), 0, false, 0, 0);
     }
 
     /**
@@ -6971,6 +7205,24 @@ class GamePanel extends JPanel implements Runnable {
         int margin = 22;
         skipButtonRect = new java.awt.Rectangle(panelW - margin - w, panelH - margin - h, w, h);
         paintPixelButton(g2d, skipButtonRect, "SKIP", 255, false);
+    }
+
+    /**
+     * TEMP DEBUG: a small "W3" button in the bottom-left while in the world that jumps
+     * straight to Wave Three (skipping the Wave One/Two finales). Clicking it latches
+     * {@link #debugSkipW3Pending}, which the game loop consumes on its own thread.
+     */
+    private void paintDebugW3Button(Graphics2D g2d, int panelW, int panelH) {
+        if (!(controlsEnabled && deathPhase == DeathPhase.NONE
+                && powerUpStage == PowerUpStage.NONE && waveNumber < 3)) {
+            debugW3ButtonRect = new java.awt.Rectangle();
+            return;
+        }
+        int w = 72;
+        int h = 44;
+        int margin = 22;
+        debugW3ButtonRect = new java.awt.Rectangle(margin, panelH - margin - h, w, h);
+        paintPixelButton(g2d, debugW3ButtonRect, "W3", 235, false, 3);
     }
 
     /**
@@ -7044,8 +7296,16 @@ class GamePanel extends JPanel implements Runnable {
         }
         // Wave One finale: the Harebinger dropped on the field (the ??? made flesh), drawn
         // in world space over the (now-empty) horde so it tracks the camera zoom/pan.
+        // Depth-sorted against the survivor by world Y so neither sprite hides the
+        // other — the one lower on the map (closer to the camera) draws on top. The
+        // hare draws AFTER the survivor's pass, so when the survivor is the closer
+        // sprite she is redrawn on top of the hare.
         if (hareSpawned) {
             paintFinaleHare(g2d);
+            if (player != null && player.getY() > bossY) {
+                // Survivor is in front of the hare — draw her over it.
+                player.draw(g2d, scale, offsetX, offsetY);
+            }
         }
         // Wave Three boss FX: the teleport burst during a hop, the arcane beams, the missiles,
         // and the claw / meteor attack sequences.
@@ -7938,6 +8198,8 @@ class GamePanel extends JPanel implements Runnable {
         waveCountdownMs = WAVE_COUNTDOWN_MS;
         waveOverlayActive = true;
         waveOverlayMillis = 0;
+        // First-time control toast: how to attack / block.
+        introHintMillis = 8000;
     }
 
     /**
@@ -8231,8 +8493,8 @@ class GamePanel extends JPanel implements Runnable {
         bossY = BOSS_SPAWN_Y;
         finaleFocusX = BOSS_SPAWN_X;
         finaleFocusY = BOSS_SPAWN_Y;
-        // Face the hare toward the survivor (the bunny idle art reads as facing left, so
-        // we mirror it when the survivor is to the right of the spawn point).
+        // Face the hare toward the survivor (the row-3 walk art faces right, so we
+        // mirror it when the survivor is to the LEFT of the spawn point).
         hareFacingRight = player != null && player.getX() > bossX;
         finaleFocus = 2;
         // Hold the camera on the spawn point while the BossTeleport burst + fade-in + shrink
@@ -8305,6 +8567,8 @@ class GamePanel extends JPanel implements Runnable {
         bossHealth = BOSS_MAX_HEALTH;
         bossDefeated = false;
         bossDeathClockMs = 0;
+        bossBeatHolding = true;
+        bossBeatRemainingMs = randomBeatMs(); // seed the beat machine on wave start
         bossHitFlashMs = 0;
         // Arm the live boss-combat tick: the witch gate opens 30 s in, then a witch every 15 s;
         // the claw telegraph fires every 15 s and the meteor every 20 s (with screen shake).
@@ -8314,6 +8578,7 @@ class GamePanel extends JPanel implements Runnable {
         bossMeteorClockMs = 0;
         bossClawPhase = BossClawPhase.IDLE;
         bossClawPhaseMs = 0;
+        bossClawProjDist = 0f;
         bossClawImpactMs = -1;
         bossMeteorPhase = BossMeteorPhase.IDLE;
         bossMeteorPhaseMs = 0;
@@ -8328,6 +8593,40 @@ class GamePanel extends JPanel implements Runnable {
         powerUpIntroClockMs = 0;
         // The Harebinger is already on the field (finaleEnd kept hareSpawned true); restore control.
         input.setLocked(false);
+    }
+
+    /**
+     * TEMP DEBUG: jump straight to Wave Three from anywhere in an active run. Wipes the
+     * field (zombies/witches/projectiles/boss projectiles), marks waves one and two
+     * finished, then runs the finale's spawn beat and hands off to beginWaveThree.
+     */
+    private void debugSkipToWaveThree() {
+        if (bossActive || waveNumber >= 3) {
+            return; // already there (or the boss is mid-fight)
+        }
+        for (int i = 0; i < enemySlots.length; i++) {
+            if (enemySlots[i] != null) {
+                enemySlots[i].kill();
+                enemySlots[i] = null;
+                respawnTimers[i] = -2;
+            }
+        }
+        extraEnemies.clear();
+        witchProjectiles.clear();
+        summonFx.clear();
+        impactFx.clear();
+        bossMissiles.clear();
+        bossBeams.clear();
+        waveOneFinished = true;
+        waveTwoFinished = true;
+        witchSpawned = false;
+        witchRef = null;
+        witchScreechActive = false;
+        witchPhase = 0;
+        finaleActive = true;
+        input.setLocked(true);
+        finaleBeatHareArrives();
+        finaleEnd();
     }
 
     /**
@@ -8561,6 +8860,20 @@ class GamePanel extends JPanel implements Runnable {
         hareArriveNext = null;
         // Disarm the Wave Three boss health bar for the next run.
         bossBarActive = false;
+        // Disarm the victory sequence + reset its clock for the next run.
+        victoryFadeStarted = false;
+        victoryFadeMillis = 0;
+        victoryMillis = 0;
+        victoryRestartRect = new java.awt.Rectangle();
+        victoryQuitRect = new java.awt.Rectangle();
+        bossBeatHolding = true;
+        bossBeatRemainingMs = randomBeatMs();
+        bossMovingNow = false;
+        bossWalkAnimMs = 0;
+        bossIdleAnimMs = 0;
+        introHintMillis = 0;
+        targetHintMillis = 0;
+        coinsCollected = 0;
         bossBarMillis = 0;
         bossHealthRatio = 1f;
         // Tear down the live boss-combat state.
@@ -8573,6 +8886,7 @@ class GamePanel extends JPanel implements Runnable {
         bossMeteorClockMs = 0;
         bossClawPhase = BossClawPhase.IDLE;
         bossClawPhaseMs = 0;
+        bossClawProjDist = 0f;
         bossClawImpactMs = -1;
         bossMeteorPhase = BossMeteorPhase.IDLE;
         bossMeteorPhaseMs = 0;
@@ -8938,6 +9252,7 @@ class GamePanel extends JPanel implements Runnable {
             case '\'': return new int[]{4,4,0,0,0,0,0};
             case '-': return new int[]{0,0,0,31,0,0,0};
             case ':': return new int[]{0,4,4,0,4,4,0};
+            case '/': return new int[]{1,1,2,4,8,16,16};
             default:  return new int[]{0,0,0,0,0,0,0};
         }
     }
@@ -9261,6 +9576,84 @@ class GamePanel extends JPanel implements Runnable {
     private static final int BTN_GAP = 18;
 
     /** Draws the appropriate title-screen view based on the current state. */
+    /**
+     * Victory screen (title-style): "YOU WON" in continuous wavy rainbow at the logo
+     * size, "for now..." as static pixel text beneath it, the coins stat, and
+     * RESTART / QUIT buttons with the title button metrics.
+     */
+    private void paintVictoryScreen(Graphics2D g2d, int panelW, int panelH) {
+        float seconds = victoryMillis / 1000f;
+        // Same font-size formula as the title logo.
+        String s = "YOU WON";
+        int charCount = s.length();
+        int fitCell = (int) ((panelW * 0.92) / (6.0 * charCount));
+        int cell = Math.max(2, Math.min(fitCell, 7));
+        int charAdv = 6 * cell;
+        int topY = (int) (panelH * 0.34);
+        int lineW = charCount * charAdv - cell;
+        int x = panelW / 2 - lineW / 2;
+        // Continuous wavy rainbow, glyph-by-glyph (the same per-glyph pattern the
+        // dialogue uses for its rainbow tokens), with a 1-cell black outline.
+        java.awt.Color ink = new java.awt.Color(6, 6, 10);
+        int[][] out = { { cell, 0 }, { -cell, 0 }, { 0, cell }, { 0, -cell } };
+        for (int pass = 0; pass < 5; pass++) {
+            int ox = pass < 4 ? out[pass][0] : 0;
+            int oy = pass < 4 ? out[pass][1] : 0;
+            for (int i = 0; i < charCount; i++) {
+                char ch = s.charAt(i);
+                if (ch == ' ') {
+                    continue;
+                }
+                java.awt.Color c = pass < 4
+                        ? ink
+                        : java.awt.Color.getHSBColor(
+                                ((i * 0.12f + seconds * 0.6f) % 1f + 1f) % 1f, 0.95f, 1f);
+                int dy = (int) Math.round(Math.sin(seconds * 2f + i * 0.5f) * cell * 0.6f);
+                drawGlyph(g2d, ch, x + ox + i * charAdv, topY + oy + dy, cell, c);
+            }
+        }
+        // "for now..." — static, smaller, under the rainbow title.
+        int subCell = Math.max(2, cell - 2);
+        String sub = "for now...";
+        int subW = sub.length() * (6 * subCell) - subCell;
+        drawPixelText(g2d, sub, panelW / 2 - subW / 2, topY + 9 * cell, subCell,
+                new java.awt.Color(150, 156, 170), 0, false, 0, 0);
+        // Stats: a spinning coin image right next to "COINS COLLECTED: N", centred as one unit.
+        int statCell = Math.max(2, cell - 1);
+        int statY = (int) (panelH * 0.54);
+        String stat = "COINS COLLECTED: " + Integer.toString(coinsCollected);
+        int statW = stat.length() * (6 * statCell) - statCell;
+        int coinSize = statCell * 12; // square, a touch taller than the text line
+        int gap = statCell * 4;
+        int totalW = coinSize + gap + statW;
+        int coinX = panelW / 2 - totalW / 2;
+        if (!coinSpin.isEmpty()) {
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                    RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+            BufferedImage coin = coinSpin.get(
+                    (int) ((victoryMillis / 90) % coinSpin.size()));
+            int ch = Math.max(1, Math.round(coinSize * (coin.getHeight() / (float) coin.getWidth())));
+            g2d.drawImage(coin, coinX, statY + (statCell * 7 - ch) / 2, coinSize, ch, null);
+            g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                    RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        }
+        drawPixelText(g2d, stat, coinX + coinSize + gap, statY, statCell,
+                new java.awt.Color(236, 240, 248), 0, false, 0, 0);
+        // RESTART / QUIT side by side on the SAME row, centred as a pair.
+        int alpha = fadeAlpha(victoryMillis - 600, BTN_FADE_MS);
+        int bw = BTN_W;
+        int bh = BTN_H;
+        int by = (int) (panelH * 0.68);
+        victoryRestartRect = new java.awt.Rectangle(
+                panelW / 2 - BTN_GAP / 2 - bw, by, bw, bh);
+        victoryQuitRect = new java.awt.Rectangle(
+                panelW / 2 + BTN_GAP / 2, by, bw, bh);
+        if (alpha > 0) {
+            paintPixelButton(g2d, victoryRestartRect, "RESTART", alpha, true, 4);
+            paintPixelButton(g2d, victoryQuitRect, "QUIT", alpha, false, 4);
+        }
+    }
+
     private void paintTitleScreen(Graphics2D g2d) {
         int panelW = getWidth();
         int panelH = getHeight();
@@ -9274,6 +9667,9 @@ class GamePanel extends JPanel implements Runnable {
                 return;
             case CREDITS:
                 paintCredits(g2d, panelW, panelH);
+                return;
+            case VICTORY:
+                paintVictoryScreen(g2d, panelW, panelH);
                 return;
             case TITLE:
             case TRANSITION:
@@ -9805,6 +10201,12 @@ class GamePanel extends JPanel implements Runnable {
      */
     public void handlePlayingClick(int mx, int my) {
         java.awt.Point p = new java.awt.Point(mx, my);
+        // TEMP DEBUG: skip-to-Wave-3 button outranks everything (it only exists during
+        // live control, so it cannot conflict with the power-up prompt or death flow).
+        if (debugW3ButtonRect.contains(p)) {
+            debugSkipW3Pending = true;
+            return;
+        }
         // Power-Up weapon-choice prompt outranks everything else (the world is frozen
         // beneath it, so no death/intro clicks are possible while it is up).
         if (powerUpStage == PowerUpStage.CHOOSING) {
@@ -9819,7 +10221,7 @@ class GamePanel extends JPanel implements Runnable {
         // reticle onto it (replaying frames 1-4). Convert the screen click to map space right
         // here on the EDT (paintComponent already wrote the camera transform on this thread),
         // then stash it for the game-loop thread to hit-test against the live enemy world.
-        if (buffActive && targetActive) {
+        if (buffActive && targetActive && !player.isDead()) {
             double invScale = scale != 0.0 ? 1.0 / scale : 1.0;
             targetClickX = (float) ((mx - offsetX) * invScale);
             targetClickY = (float) ((my - offsetY) * invScale);
@@ -9877,6 +10279,14 @@ class GamePanel extends JPanel implements Runnable {
                     // settled title (bunny + all buttons) without replaying the intro.
                     titleMillis = TITLE_SETTLED_MS;
                     state = GameState.TITLE;
+                }
+                break;
+            case VICTORY:
+                if (victoryRestartRect.contains(mx, my)) {
+                    quitToTitle();
+                    beginGameTransition();
+                } else if (victoryQuitRect.contains(mx, my)) {
+                    quitToTitle();
                 }
                 break;
             default:
