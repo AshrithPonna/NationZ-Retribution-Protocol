@@ -8938,6 +8938,8 @@ class GamePanel extends JPanel implements Runnable {
             case '\'': return new int[]{4,4,0,0,0,0,0};
             case '-': return new int[]{0,0,0,31,0,0,0};
             case ':': return new int[]{0,4,4,0,4,4,0};
+            case '(': return new int[]{4,8,16,16,16,8,4};
+            case ')': return new int[]{4,2,1,1,1,2,4};
             default:  return new int[]{0,0,0,0,0,0,0};
         }
     }
