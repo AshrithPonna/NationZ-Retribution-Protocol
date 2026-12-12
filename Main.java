@@ -9743,16 +9743,32 @@ class GamePanel extends JPanel implements Runnable {
             "NATIONZ: RETRIBUTION PROTOCOL",
             "A CS18000 Project (Iteration 5)",
             "PROGRAMMER: Ashrith Ponna, Qwen3, Qwen3-Small",
-            "ART: Boss (CursedLake), Witch/Zombie (Stealthix), Map (PTDesigns), Effects (Nerijs), Coin (Sevencrane), Time (Zoedoz), & Heart/Health Bar (Khurdbeen)",
+            "ART:",
+            "- Boss (CursedLake)",
+            "- Witch/Zombie (Stealthix)",
+            "- Map (PTDesigns)",
+            "- Effects (Nerijs)",
+            "- Coin (SEVENCRANE)",
+            "- Time (Zoedoz)",
+            "- Survivor (CC0)",
+            "- Heart/Health Bar (Khurdbeen)",
             "THANKS FOR PLAYING, HAVE A GOOD DAY!",
         };
         int rowCell = 3;
-        int y = (int) (panelH * 0.34);
+        int y = (int) (panelH * 0.30);
+        int bulletX = (int) (panelW * 0.18);
         for (String e : lines) {
-            int ew = e.length() * (6 * rowCell) - rowCell;
-            drawPixelText(g2d, e, panelW / 2 - ew / 2, y, rowCell,
+            boolean isBullet = e.startsWith("- ") || e.equals("ART:");
+            int x;
+            if (isBullet) {
+                x = bulletX;
+            } else {
+                int ew = e.length() * (6 * rowCell) - rowCell;
+                x = panelW / 2 - ew / 2;
+            }
+            drawPixelText(g2d, e, x, y, rowCell,
                     new java.awt.Color(210, 214, 226), 0, false, 0, 0);
-            y += 11 * rowCell + 12;
+            y += 11 * rowCell;
         }
         paintBackButton(g2d, panelW, panelH);
     }
