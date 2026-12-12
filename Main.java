@@ -3221,7 +3221,7 @@ class GamePanel extends JPanel implements Runnable {
     /** Cap on how many witches the boss may field at once (avoids flooding the arena). */
     private static final int BOSS_MAX_WITCHES = 3;
     /** Boss health pool: 300 hp (melee chips 10/swing; weapon damage scales with the gun). */
-    private static final int BOSS_MAX_HEALTH = 600;
+    private static final int BOSS_MAX_HEALTH = 1500;
     /** Damage the survivor's melee swing does to the boss per hit. */
     private static final int BOSS_MELEE_DAMAGE = 10;
     /** Wave Three spawn point (map px): the Harebinger drops in the lower-left of the arena. */
@@ -3861,7 +3861,7 @@ class GamePanel extends JPanel implements Runnable {
      */
     private void loadWeaponFx() {
         sniperDef.fireMs = 750; // 0.75s between shots
-        sniperDef.damage = 75; // 8 shots to the 600 hp boss; still strong on mobs
+        sniperDef.damage = 75; // 20 shots to the 1500 hp boss; still strong on mobs
         sniperDef.projSpeed = 1150f;
         sniperDef.projDraw = 96;
         sniperDef.projFrameMs = 60;
@@ -4130,7 +4130,7 @@ class GamePanel extends JPanel implements Runnable {
     }
 
     /**
-     * Applies damage to the boss: decrements its 600 hp pool, flashes it red, and triggers
+     * Applies damage to the boss: decrements its 1500 hp pool, flashes it red, and triggers
      * the death fade (then field clear) at zero. Loop-thread only.
      */
     private void damageBoss(int amount, float sx, float sy) {
