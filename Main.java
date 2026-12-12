@@ -9710,12 +9710,15 @@ class GamePanel extends JPanel implements Runnable {
                 cell, new java.awt.Color(210, 40, 46), 0, false, 0, 0);
 
         String[] entries = {
-            "- TITLE SCREEN WITH WAVE LOGO",
-            "- NARRATOR BUNNY FADES IN, FOGGED",
-            "- INTRO CINEMATIC + DIALOGUE",
-            "- WAVE ONE: ZOMBIE HORDE ESCALATION",
-            "- BLOCK / PARRY COUNTER SYSTEM",
-            "- COIN MAGNET PICKUPS + HP REWARD",
+            "- CREATED INITIAL MAP",
+            "- DEVELOPED NARRATOR DIALOGUE",
+            "- DESIGNED WAVE-BASED SYSTEM",
+            "- ADDED ENEMY VARIANTS",
+            "- ADDED ENEMY ATTACK MECHANICS",
+            "- ADDED COINS & HEALTH",
+            "- ADDED BOSS AND POWER-UPS",
+            "- ADDED REVIVE SYSTEM",
+            "- ADDED TITLE AND END SCREEN",
         };
         int rowCell = 3;
         int y = (int) (panelH * 0.22);
@@ -9738,10 +9741,10 @@ class GamePanel extends JPanel implements Runnable {
 
         String[] lines = {
             "NATIONZ: RETRIBUTION PROTOCOL",
-            "A PIXEL SURVIVOR HORDE GAME",
-            "CODE + DESIGN: YOU",
-            "ART: SPRITE PACKS",
-            "THANKS FOR PLAYING",
+            "A CS18000 Project (Iteration 5)",
+            "PROGRAMMER: Ashrith Ponna, Qwen3, Qwen3-Small",
+            "ART: Boss (CursedLake), Witch/Zombie (Stealthix), Map (PTDesigns), Effects (Nerijs), Coin (Sevencrane), Time (Zoedoz), & Heart/Health Bar (Khurdbeen)",
+            "THANKS FOR PLAYING, HAVE A GOOD DAY!",
         };
         int rowCell = 3;
         int y = (int) (panelH * 0.34);
