@@ -12,12 +12,12 @@ Welcome to NationZ: Retribution Protocol.
 You, a survivor tasked with survival, have to face off against enemies like witches and zombies, trying to find the true enemy behind your current stature. 
 
 Here are some inputs:
-[x] 'E' to attack enemies (multiple waves are applicable).
-[x] 'F' to black attacks from enemies, with exception to projectiles).
-[x] 'F' to parray attacks based on timings (corresponding to projectiles).
-[x] Collect power-ups that spawn randomly to gain an advantage against your enemies.
-[x] Uncover the secrets behind the 'boss'.
-[x] Try to survive as long as you can.
+- [x] 'E' to attack enemies (multiple waves are applicable).
+- [x] 'F' to black attacks from enemies, with exception to projectiles).
+- [x] 'F' to parray attacks based on timings (corresponding to projectiles).
+- [x] Collect power-ups that spawn randomly to gain an advantage against your enemies.
+- [x] Uncover the secrets behind the 'boss'.
+- [x] Try to survive as long as you can.
 
 
 ## Compilation Methodology
@@ -41,18 +41,18 @@ Last but not least, have fun!
 ## Technical Stack
 `The entries below correspond to the primary constructors behind this project.`
 
-[x] Java (with relevant classes, methods, and libraries)
+- [x] Java (with relevant classes, methods, and libraries)
 
 ## Asset Credits
 `The entries below correspond to credited assets implemented in this project.`
-[x] Boss (CursedLake)
-[x] Witch/Zombie (Stealthix)
-[x] Map (PTDesigns)
-[x] Effects (Nerijs)
-[x] Coin (SEVENCRANE)
-[x] Time (Zoedoz)
-[x] Survivor (CC0 Attribution)
-[x] Heart/Health Bar (Khurdbeen)
+- [x] Boss (CursedLake)
+- [x] Witch/Zombie (Stealthix)
+- [x] Map (PTDesigns)
+- [x] Effects (Nerijs)
+- [x] Coin (SEVENCRANE)
+- [x] Time (Zoedoz)
+- [x] Survivor (CC0 Attribution)
+- [x] Heart/Health Bar (Khurdbeen)
 
 Thank you to all of these talented creators for their assets!
 
