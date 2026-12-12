@@ -1,17 +1,11 @@
 # Reflection Document
 `The following details the reflection process behind a target prompt during the agentic-AI generation process.`
 
-A single document (REFLECTION.md):
-
-Pick one entry from your log (ideally the messiest) and tell its full story: the prompts (verbatim), the diff or its key excerpt, what you did to verify, what failed and why, which recovery technique you used, and two or three sentences on what you'd do differently next time. Evidence beats adjectives: show the prompt, show the code, show what the AI model produced.
-
-The reflection must be in your own words. Do not use qwen3 or any other LLM to write the reflection for you.
-
 **Prompt:** Sprite Animations (Entry 2)
 
 **Rationale:** I initially wanted to create a survivor sprite that was animated; however, it was difficult. The CC0 variant that I recieved had two grids. The first grid had the upper portion of the sprite, displayed in different animation-based images. The bottom grid was displaced (the first column was the death animation for the character, whilst the other images corresponded to the bottom portion of the sprite's movement animations).
 
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 **Input #1:** "Hey, I added a sprite in the workspace directory, but it's a little complicated, with a CC0 license, it's kind of broken up into a top portion and bottom portion, where the top portion has the upper part of the character moving directionally (with each row corresponding to different weapons, and each column corresponding to different directions). The bottom is the same as well; however, the first column is the death animation, and the corresponding rows from columns two onwards are walk animations and the columns after one are directions). This is envisioned as a grid, the top animations are contact_scientist_top.png and contact_scientist.png."
 
@@ -23,7 +17,7 @@ The reflection must be in your own words. Do not use qwen3 or any other LLM to w
 
 **Recovery Technique:** To recover, it might be best to keep the prompt shortened, with an emphasis on the grid-like image system implemented into the workspace so that the model won't focus too much on trying to understand how to approach image analysis; rather, it will focus more time in regards to how exactly the grid can be converted into squares, where each square can be isolated with pure accuracy. 
 
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 **Input #2:** "Based on the context you already have, the two images I've attacked in the workspace, contact_scientist_top.png and contact_scientist.png, corresponding to the top of sprite's animation and bottom of sprite's animation, respectively, are grid images. Each row/column in the denoted grids have images of the sprite that, when paired together, correspond to movement animations. Use context from the previous prompt to pair this. Again, the first column in the contact_scientist.png file is the death animation of the survivor."
 
@@ -114,5 +108,88 @@ public class AutoGrid {
     }
 }
 ```
+
+**SpriteGridAnalyzer.java**
+
+```bash
+package tools;
+
+import javax.imageio.ImageIO;
+import java.awt.image.BufferedImage;
+import java.io.File;
+
+/** Scans a sprite sheet for fully-transparent gutter rows/cols to infer the frame grid. */
+public class SpriteGridAnalyzer {
+    public static void main(String[] args) throws Exception {
+        for (String p : args) {
+            BufferedImage img = ImageIO.read(new File(p));
+            int w = img.getWidth(), h = img.getHeight();
+            System.out.println("=== " + p + " (" + w + "x" + h + ") ===");
+            int alpha = img.getColorModel().hasAlpha() ? 1 : 0;
+            // transparent column mask
+            boolean[] colEmpty = new boolean[w];
+            boolean[] rowEmpty = new boolean[h];
+            for (int x = 0; x < w; x++) {
+                boolean empty = true;
+                for (int y = 0; y < h; y++) {
+                    if (isOpaque(img, x, y)) { empty = false; break; }
+                }
+                colEmpty[x] = empty;
+            }
+            for (int y = 0; y < h; y++) {
+                boolean empty = true;
+                for (int x = 0; x < w; x++) {
+                    if (isOpaque(img, x, y)) { empty = false; break; }
+                }
+                rowEmpty[y] = empty;
+            }
+            System.out.println("Opaque column runs:");
+            printRuns(colEmpty, true);
+            System.out.println("Opaque row runs:");
+            printRuns(rowEmpty, false);
+        }
+    }
+
+    static boolean isOpaque(BufferedImage img, int x, int y) {
+        int argb = img.getRGB(x, y);
+        int a = (argb >>> 24) & 0xFF;
+        return a > 10;
+    }
+
+    static void printRuns(boolean[] empty, boolean horizontal) {
+        int start = -1;
+        for (int i = 0; i < empty.length; i++) {
+            if (!empty[i] && start == -1) start = i;
+            if (empty[i] && start != -1) {
+                System.out.println((horizontal ? "x " : "y ") + start + ".." + (i - 1) + " (len " + (i - start) + ")");
+                start = -1;
+            }
+        }
+        if (start != -1) System.out.println((horizontal ? "x " : "y ") + start + ".." + (empty.length - 1) + " (len " + (empty.length - start) + ")");
+    }
+}
+```
+
+As you can see, with these helper classes and according methods, the agent is able to determine rows and columns within a grid, and further isolate images and combine them based on the outputs set by these methods in particular. However, despite this, the model was still unable to resolve the bottom animations of the sprite as they still showed the death animation from column one in the grid containing the bottom animations for the survivor sprite. 
+
+**Verification:** To verify this, once again, I ran `java Main.java` and cycled past the title screen and first wave to view my character whilst it moved. As seen, the upper sprite animations were fixed as they were direction-centric, and responded to movement-based inputs accordingly. Still, the bottom animation for the sprite was not working as it still showed a death animation for the sprite. Despite resolving one of the two aforementioned issues, this diff was a REJECTION as the bottom animationed were still bugged. 
+
+**Failing Mechanism:** The main component that served as a catalyst behind the irregular bottom sprite animations most probably was context reduction. During the prompting process, there were several instances when the token capacity was reached; as a result, to continue the conversation, the model had to reduce token context, which put less emphasis on the presence of death animations in the first column of the bottom sprite animations grid. 
+
+**Recovery Technique:** Again, similar to the aforementioned recovery technique. To fix this, it's best to reduce input tokens and approach the model on a step-by-step basis. This way, during token reduction, there is no concern about losing emphasis on one constraint versus another as the prompt is representative of one sole constraint instead of many. Thus, this way, next time, the model will only have the context to resolve one issue, which will remain apparent even after token reduction. 
+
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+**Input #3:** "Good start, now, please, look at contact_scientist.png, column 0 are death animations, which should NOT be used during movement at all. Each row corresponds to a full walk cycle animation, where each column, after column 0 is different directionality (from down to down (clockwise)). Thus, with this context, and the context of the previous chat, please resolve this issue."
+
+**Output/Diff:** In this case, the model actually successfully added a bottom sprite animation for the survivor without falt, where, based on inputs of directionality, according animations played. The model, **with emphasis on the singular constraint**, used the previous classes and helper methods to construct a direction-based sprite movement system (with merged .pngs). 
+
+**Verification:** Again, to verify, I simply ran `java Main.java`, where I bypassed the title screen and wave one dialogue to test movement inputs on the survivor sprite. As a result, the sprite's top animations responded to direction perfectly, and additionally, the death animations in the bottom sprite animations was not apparent, and was replaced with direction-based walking animations that responded well to direction. 
+
+**Failing Mechanism:** No failing mechanisms existed here; rather, the system was fixed!
+
+**Recovery Technique:** To recover overall, I'd break the input tokens into different steps/phases so that the model can focus on one constraint at a time instead of there being a risk that during context reduction, different constraints will be lost. This way, the model will be focusing on one objective only, instead of multiple, almost guaranteeing emphasis towards that aforementioned sole objection instead of placing emphasis on one objective over another, when given a prompt with multiple constraints. 
+
+Again, as a resolution, next time, I'd break a larger token-based prompt in different iterations and steps so that the model can focus on one constraint/objective at a time. This way, during token reduction actions, there isn't emphasis lost towards the one constraint the model is trying to implement. Additionally, instead of creating prompts with multiple objectives, as aforementioned, it's best to allow the model to focus on one task (instead of multiple or a larger task that incorporates a multitude of different tasks).
 
 
