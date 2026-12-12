@@ -43,6 +43,16 @@ public class Main {
         frame.setDefaultCloseOperation(WindowConstants.EXIT_ON_CLOSE);
         frame.add(panel);
         frame.pack();
+        // Fit the window on the screen (macOS leaves ~25pt for the menu bar + the Dock
+        // eats from the bottom), so the title button row is never clipped off-screen.
+        java.awt.Dimension screen = java.awt.Toolkit.getDefaultToolkit().getScreenSize();
+        int margin = 60;
+        java.awt.Dimension size = frame.getSize();
+        if (size.width > screen.width - margin || size.height > screen.height - margin) {
+            double s = Math.min((screen.width - margin) / (double) size.width,
+                    (screen.height - margin) / (double) size.height);
+            frame.setSize((int) Math.round(size.width * s), (int) Math.round(size.height * s));
+        }
         frame.setLocationRelativeTo(null);
         frame.setVisible(true);
 
@@ -3659,11 +3669,11 @@ class GamePanel extends JPanel implements Runnable {
     private static final int TRANSITION_MS = 1400;     // title→world vertical slide
 
     public GamePanel(String mapPath, Player player) {
-        this(mapPath, new Dimension(1100, 850), player, null);
+        this(mapPath, new Dimension(1100, 920), player, null);
     }
 
     public GamePanel(String mapPath, Player player, Enemy enemy) {
-        this(mapPath, new Dimension(1100, 850), player, enemy);
+        this(mapPath, new Dimension(1100, 920), player, enemy);
     }
 
     public GamePanel(String mapPath, Dimension displaySize, Player player) {
