@@ -4,12 +4,15 @@ This application was written solely in Java, with the utility of various differe
 
 ## Compilation Methodology
 1. If you are downloading straight from this repository, first:
-   ``cd NationZ-Retribution-Protocol``
-2. After, to see the window that hosts the game, you can simply run:
-   ``java Main.java``
-3. You can now play the game accordingly!
-4. If you want to see compiled tests, please run:
-   ``javac -cp junit-platform-console-standalone-1.14.3.jar *.java
-java -jar junit-platform-console-standalone-1.14.3.jar execute -cp . --scan-class-path``
+   ```bash
+   cd NationZ-Retribution-Protocol```
+3. After, to see the window that hosts the game, you can simply run:
+   ```bash
+   java Main.java```
+5. You can now play the game accordingly!
+6. If you want to see compiled tests, please run:
+   ```bash
+   javac -cp junit-platform-console-standalone-1.14.3.jar *.java
+java -jar junit-platform-console-standalone-1.14.3.jar execute -cp . --scan-class-path```
 Last but not least, have fun!
    
