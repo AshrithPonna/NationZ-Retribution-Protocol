@@ -67,14 +67,15 @@ With the three aforementioned ideas of **changed game logistics, applicable rule
 
 Creators:
 
- Boss (CursedLake)
- Witch/Zombie (Stealthix)
- Map (PTDesigns)
- Effects (Nerijs)
- Coin (SEVENCRANE)
- Time (Zoedoz)
- Survivor (CC0 Attribution)
- Heart/Health Bar (Khurdbeen)
+-[x] Boss (CursedLake)
+-[x] Witch/Zombie (Stealthix)
+-[x] Map (PTDesigns)
+-[x] Effects (Nerijs)
+-[x] Coin (SEVENCRANE)
+-[x] Time (Zoedoz)
+-[x] Survivor (CC0 Attribution)
+[x] Heart/Health Bar (Khurdbeen)
+
 Thank you to all of these talented creators for their assets!
 
 More updates are arriving, thanks for playing!
