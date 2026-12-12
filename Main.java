@@ -10102,7 +10102,7 @@ class GamePanel extends JPanel implements Runnable {
                     new java.awt.Color(210, 214, 226), 0, false, 0, 0);
             y += 11 * rowCell + 10;
         }
-        paintBackButton(g2d, panelW, panelH);
+        paintBackButton(g2d, panelW, panelH, 0.80f);
     }
 
     /** Credits sub-view. */
@@ -10140,13 +10140,13 @@ class GamePanel extends JPanel implements Runnable {
                     new java.awt.Color(210, 214, 226), 0, false, 0, 0);
             y += 11 * rowCell;
         }
-        paintBackButton(g2d, panelW, panelH);
+        paintBackButton(g2d, panelW, panelH, 0.88f);
     }
 
     /** Shared Back button for the sub-views (always fully visible). */
-    private void paintBackButton(Graphics2D g2d, int panelW, int panelH) {
+    private void paintBackButton(Graphics2D g2d, int panelW, int panelH, float yRatio) {
         backButtonRect = new java.awt.Rectangle(panelW / 2 - BTN_W / 2,
-                (int) (panelH * 0.82), BTN_W, BTN_H);
+                (int) (panelH * yRatio), BTN_W, BTN_H);
         paintPixelButton(g2d, backButtonRect, "BACK", 255, false);
     }
 
