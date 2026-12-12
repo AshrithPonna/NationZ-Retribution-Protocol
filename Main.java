@@ -7228,24 +7228,26 @@ class GamePanel extends JPanel implements Runnable {
      * bar. Clicking one jumps the run straight to the beginning of that wave.
      */
     private void paintWaveSkipButtons(Graphics2D g2d, int panelW, int panelH) {
+        // Hidden while any dialogue line is on screen (the dialogue box anchors to the
+        // bottom-centre, which is exactly where this row sits, so they would overlap).
         boolean show = waveNumber >= 1 && waveNumber <= 3
-                && deathPhase == DeathPhase.NONE && !victoryFadeStarted;
+                && deathPhase == DeathPhase.NONE && !victoryFadeStarted && !dialogueActive;
         if (!show) {
             waveSkip1Rect = new java.awt.Rectangle();
             waveSkip2Rect = new java.awt.Rectangle();
             waveSkip3Rect = new java.awt.Rectangle();
             return;
         }
-        int bw = 116, bh = 36, gap = 14;
+        int bw = 96, bh = 32, gap = 14;
         int totalW = bw * 3 + gap * 2;
         int startX = (panelW - totalW) / 2;
         int y = panelH - bh - 30;
         waveSkip1Rect = new java.awt.Rectangle(startX, y, bw, bh);
         waveSkip2Rect = new java.awt.Rectangle(startX + bw + gap, y, bw, bh);
         waveSkip3Rect = new java.awt.Rectangle(startX + 2 * (bw + gap), y, bw, bh);
-        paintPixelButton(g2d, waveSkip1Rect, "WAVE 1", 255, false, 3);
-        paintPixelButton(g2d, waveSkip2Rect, "WAVE 2", 255, false, 3);
-        paintPixelButton(g2d, waveSkip3Rect, "WAVE 3", 255, false, 3);
+        paintPixelButton(g2d, waveSkip1Rect, "WAVE 1", 255, false, 2);
+        paintPixelButton(g2d, waveSkip2Rect, "WAVE 2", 255, false, 2);
+        paintPixelButton(g2d, waveSkip3Rect, "WAVE 3", 255, false, 2);
     }
 
     /**
@@ -10308,9 +10310,10 @@ class GamePanel extends JPanel implements Runnable {
             targetClickY = (float) ((my - offsetY) * invScale);
             targetClickPending = true;
         }
-        // Wave-skip buttons (only live during an active wave, never during death/victory).
+        // Wave-skip buttons (only live during an active wave, never during death/victory
+        // or a dialogue line — matching paintWaveSkipButtons' visibility gate).
         if (waveNumber >= 1 && waveNumber <= 3 && deathPhase == DeathPhase.NONE
-                && !victoryFadeStarted) {
+                && !victoryFadeStarted && !dialogueActive) {
             if (waveSkip1Rect.contains(p)) {
                 skipToWave(1);
                 return;
