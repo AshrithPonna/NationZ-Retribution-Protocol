@@ -26,11 +26,12 @@ With the three aforementioned ideas of **changed game logistics, applicable rule
 | #10 | Adding Weapon UI (w/image swapping updates) | Eyes (UI viewed on window, especially relevant changes)
 | #11 | Adding Death Occurrence + Restart Screen| Eyes (visual indicators and death screen viewed on screen)
 | #12 | Adding Title Screen | Eyes (visual observation of opening screen on window)
-| #13 | Adding Additional UI (Coin, Health, and Time) | Eyes (UI viewed on window, especially relevant changes)
-| #14 | Adding Power-Up Sprite (w/anims) | Eyes/Run (disappearance of sprites indicate power-up collection; this is based off of visibility of window and sprite movement)
-| #15 (COMING SOON) | Adding QoL Finalities (sound effects + music) | Ears (music and auditory indicators are apparent to the client during relevant moments)
-| #16 | Activating Power-Ups | Eyes/Experience (power-up effects alter gameplay, which is visible in window and during gameplay)
-| #17 | Adding Time Constraint (to power-ups) | Eyes/Time/Experience (power-up effects are viewed on screen and when they are removed by visual indicators; after a certain amount of time, the effect experience, and during the experience, this is seen.
+| #13 | Adding End Screen | Eyes (visual observation of ending screen on window after winning)
+| #14 | Adding Additional UI (Coin, Health, and Time) | Eyes (UI viewed on window, especially relevant changes)
+| #15 | Adding Power-Up Sprite (w/anims) | Eyes/Run (disappearance of sprites indicate power-up collection; this is based off of visibility of window and sprite movement)
+| #16 (COMING SOON) | Adding QoL Finalities (sound effects + music) | Ears (music and auditory indicators are apparent to the client during relevant moments)
+| #17 | Activating Power-Ups | Eyes/Experience (power-up effects alter gameplay, which is visible in window and during gameplay)
+| #18 | Adding Time Constraint (to power-ups) | Eyes/Time/Experience (power-up effects are viewed on screen and when they are removed by visual indicators; after a certain amount of time, the effect experience, and during the experience, this is seen.
 
 ## Tour Log
 `The entries below are representative of where the requirements for the project are actually located.`
@@ -78,4 +79,3 @@ Creators:
 Thank you to all of these talented creators for their assets!
 
 More updates are arriving, thanks for playing!
-
